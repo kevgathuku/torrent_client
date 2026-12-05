@@ -21,23 +21,28 @@ end
 
 ## Downloading (CLI)
 
-One command runs the whole pipeline — parse, layout, tracker announce,
-download with resume:
+One command runs the whole pipeline — parse, layout, tracker announce
+with DHT fallback, download with resume:
 
 ```bash
 mix torrent download path/to/file.torrent --dir ~/downloads
 ```
 
-The session announces to every tracker, downloads with rarest-first
-assignment plus watchdog retries, publishes verified pieces to
-`<dir>/.resume` as they complete, and prints `complete <id>` when done.
-Restarting the same command (or the node) resumes from `.resume` —
-already-verified pieces are never re-downloaded. Many torrents run
-concurrently, each in its own supervised subtree and directory.
+The session announces to every tracker and the DHT swarm in parallel,
+downloads with rarest-first assignment plus watchdog retries, publishes
+verified pieces to `<dir>/.resume` as they complete, and prints
+`complete <id>` when done. Restarting the same command (or the node)
+resumes from `.resume` — already-verified pieces are never re-downloaded.
+Many torrents run concurrently, each in its own supervised subtree and
+directory. A torrent that never gets started (no peers anywhere) is
+re-announced on a bounded backoff instead of giving up at once; once it
+makes progress, give-ups stay terminal and `resume` retries manually.
+Completed torrents stop: the client downloads but does not seed.
 
 ## All commands
 
 ```bash
+mix torrent --log-level debug download path/to/file.torrent   # per-invocation console log level
 mix torrent parse path/to/file.torrent            # info-hash, piece count, total bytes
 mix torrent download path/to/file.torrent [--dir DIR] [--timeout MS]
 mix torrent status                                # every torrent: id, status, path, dir
@@ -77,6 +82,7 @@ TorrentClient.Session.forget(id)        # drop entry, keep data
 ```
 
 Statuses: `:downloading | :paused | :complete | :stalled | :exhausted`.
+`status` shows live `verified/total` progress while downloading.
 
 ## Configuration
 
@@ -124,12 +130,18 @@ config :torrent_client, log_file: "/var/log/torrent.log"
 - Peer worker: handshakes, sends interest plus unchoke, requests the
   piece in 16 KiB blocks (up to five in flight) while unchoked and under
   a per-piece deadline, verifies the SHA1, and writes through the disk
-  seam — then exits `:normal` (which never restarts). Failures stop
-  fail-closed and the supervisor restarts them bounded by intensity.
-- Coordinator: rarest-first assignment, in-flight tracking, endgame
-  duplication with wire Cancel, stall watchdog with a give-up budget,
-  poison-peer skip, and one re-announce before giving up on an empty
-  swarm.
+  seam — then exits. Crashed workers are never restarted; the
+  coordinator requeues the piece and reassigns within its own budgets.
+  An unchoke grants fresh patience windows, so tit-for-tat seeders that
+  choke freeloaders still get to serve.
+- Coordinator: one selection seam picks the rarest peer-held piece first
+  (reported holders before optimistic unknowns, webseed last resort),
+  with in-flight tracking, endgame duplication with wire Cancel, stall
+  watchdog with a give-up budget, and poison-peer skip.
+- Peer discovery: tracker announce and DHT lookups run concurrently and
+  merge by endpoint. The DHT node keeps a persistent routing-table
+  cache (`~/.cache/torrent_client/dht.dat`) so restarts skip cold
+  bootstrap; unresponsive nodes are ejected as lookups fail them.
 
 Documentation can be generated with [ExDoc](https://github.com/elixir-lang/ex_doc)
 and published on [HexDocs](https://hexdocs.pm). Once published, the docs can
