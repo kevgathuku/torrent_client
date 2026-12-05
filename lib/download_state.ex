@@ -41,6 +41,12 @@ defmodule DownloadState do
     MapSet.difference(all, MapSet.union(verified, inflight))
   end
 
+  @doc "Needed pieces plus in-flight ones: every index assignment may return."
+  @spec outstanding(t()) :: MapSet.t()
+  def outstanding(%__MODULE__{inflight: inflight} = state) do
+    MapSet.union(needed(state), inflight)
+  end
+
   @doc "True when every piece is verified."
   @spec complete?(t()) :: boolean()
   def complete?(%__MODULE__{total: total, verified: verified}) do

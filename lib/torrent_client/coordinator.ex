@@ -430,54 +430,33 @@ defmodule TorrentClient.Coordinator do
     end
   end
 
+  # Piece sources (peers, webseeds, DHT peers alike) route through one
+  # selection seam: availability snapshots in, best assignment out.
   defp next_assignment(state) do
     idle = idle_peers(state)
-    pick(state, idle, rarity_counts(state, idle), [])
-  end
 
-  defp pick(state, idle, counts, excluded) do
-    case DownloadState.assign(state.download, counts) do
-      {:ok, index, download} ->
-        cond do
-          index in excluded ->
-            :none
+    peers =
+      for peer <- idle do
+        key = peer_key(peer)
 
-          peer = find_holder(idle, index, state) ->
-            {:ok, peer, index, download}
-
-          true ->
-            pick(state, idle, Map.put(counts, index, 0), [index | excluded])
-        end
-
-      {:error, _} ->
-        webseed_fallback(state)
-    end
-  end
-
-  # No peer-held piece is assignable (empty or exhausted swarm): offer
-  # the lowest still-needed piece to webseed. Peers always win above,
-  # so this only fires as a last resort; a lone `1` count marks the
-  # piece in flight through the shared assign path.
-  defp webseed_fallback(state) do
-    if state.webseed_urls == [] do
-      :none
-    else
-      needed =
-        state.download |> DownloadState.needed() |> MapSet.to_list() |> Enum.sort()
-
-      case Enum.find(needed, &webseed_eligible?(state, &1)) do
-        nil ->
-          :none
-
-        index ->
-          {:ok, _index, download} = DownloadState.assign(state.download, %{index => 1})
-          {:ok, {:webseed, index}, index, download}
+        %{
+          peer: peer,
+          held: Map.get(state.availability, key),
+          missing: Map.get(state.missing, key, MapSet.new()),
+          failures: Map.get(state.failures, key, 0)
+        }
       end
-    end
-  end
 
-  defp webseed_eligible?(state, index) do
-    not MapSet.member?(state.skipped, {:webseed, index})
+    webseed = %{
+      available: state.webseed_urls != [],
+      skipped: for({:webseed, index} <- state.skipped, into: MapSet.new(), do: index)
+    }
+
+    case TorrentClient.PeerSource.select(state.download, peers, webseed) do
+      {:peer, peer, index, download} -> {:ok, peer, index, download}
+      {:webseed, index, download} -> {:ok, {:webseed, index}, index, download}
+      :none -> :none
+    end
   end
 
   defp idle_peers(state) do
@@ -490,47 +469,6 @@ defmodule TorrentClient.Coordinator do
     Enum.reject(state.peers, fn peer ->
       MapSet.member?(busy, peer_key(peer)) or MapSet.member?(state.skipped, peer_key(peer))
     end)
-  end
-
-  # Eligible holders among idle peers: not known-missing, and either
-  # reported holding the piece or not yet reported (optimistic).
-  defp rarity_counts(state, idle) do
-    for index <- DownloadState.needed(state.download), into: %{} do
-      {index, Enum.count(idle, &eligible?(&1, index, state))}
-    end
-  end
-
-  defp eligible?(peer, index, state) do
-    key = peer_key(peer)
-
-    not MapSet.member?(Map.get(state.missing, key, MapSet.new()), index) and
-      (not Map.has_key?(state.availability, key) or
-         MapSet.member?(state.availability[key], index)) and
-      not demoted?(state, key, index)
-  end
-
-  # A peer that already failed without ever reporting a byte spent its
-  # optimistic chance: while a webseed can serve this piece, the worker
-  # slot goes to the source that moves. Reported holders keep priority;
-  # without webseeds, or once the webseed is skipped for this piece, the
-  # peer is eligible again.
-  defp demoted?(state, key, index) do
-    Map.get(state.failures, key, 0) >= 1 and not Map.has_key?(state.availability, key) and
-      webseed_viable?(state, index)
-  end
-
-  defp webseed_viable?(state, index) do
-    state.webseed_urls != [] and not MapSet.member?(state.skipped, {:webseed, index})
-  end
-
-  # Prefer reported holders over optimistic unknowns; both peer-ordered.
-  defp find_holder(idle, index, state) do
-    {reported, unreported} =
-      idle
-      |> Enum.filter(&eligible?(&1, index, state))
-      |> Enum.split_with(&Map.has_key?(state.availability, peer_key(&1)))
-
-    List.first(reported ++ unreported)
   end
 
   defp start_worker(state, {:webseed, _} = peer, index) do
