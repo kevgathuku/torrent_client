@@ -102,17 +102,22 @@ defmodule TorrentClient.Announcer do
     end
   end
 
+  # BEP 15 sizes one exchange at 15s: loaded public trackers routinely
+  # take 5-15s per round trip, and a new socket pays it every time.
+  @udp_step_timeout 15_000
+
   defp udp_announce(state, url) do
     %{host: host, port: port} = URI.parse(url)
 
     with xid <- :rand.uniform(0xFFFFFFFF),
          {:ok, connect_req} <- UdpTracker.encode_connect(xid),
-         {:ok, %{data: connect_resp}} <- state.udp.send_recv(host, port, connect_req, 5_000),
+         {:ok, %{data: connect_resp}} <-
+           state.udp.send_recv(host, port, connect_req, @udp_step_timeout),
          {:ok, %{connection_id: conn}} <- UdpTracker.decode_connect(connect_resp, xid),
          axid <- :rand.uniform(0xFFFFFFFF),
          {:ok, announce_req} <- UdpTracker.encode_announce(announce_params(state, conn, axid)),
          {:ok, %{family: family, data: announce_resp}} <-
-           state.udp.send_recv(host, port, announce_req, 5_000),
+           state.udp.send_recv(host, port, announce_req, @udp_step_timeout),
          {:ok, %{peers: raw_peers, interval: interval}} <-
            UdpTracker.decode_announce(announce_resp, axid, ip_version(family)),
          {:ok, peers} <- Peer.parse_compact(raw_peers, ip_version(family)) do
@@ -185,7 +190,8 @@ defmodule TorrentClient.Announcer do
   Maximum coverage: one success never stops the rest, errors and timeouts
   are skipped, peers dedupe by address. The call resolves within roughly
   `ceil(n / max_concurrency) * timeout` even when every tracker is
-  black-holed — late answers are dropped, not waited on.
+  black-holed — late answers are dropped, not waited on. The default
+  fits two BEP-15 UDP round trips with margin.
   """
   @spec announce_all([String.t()], (String.t() -> {:ok, map()} | {:error, term()}), keyword()) ::
           {:ok, %{peers: [map()], interval: non_neg_integer() | nil}} | {:error, :no_trackers}
@@ -196,7 +202,7 @@ defmodule TorrentClient.Announcer do
   def announce_all(urls, query, opts)
       when is_list(urls) and is_function(query, 1) and is_list(opts) do
     max_concurrency = Keyword.get(opts, :max_concurrency, 8)
-    timeout = Keyword.get(opts, :timeout, 15_000)
+    timeout = Keyword.get(opts, :timeout, 35_000)
 
     urls
     |> Task.async_stream(safe(query),

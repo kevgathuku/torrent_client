@@ -49,7 +49,8 @@ defmodule TorrentClient.Session do
   Start the session. Opts: `:name` (default `TorrentClient.Session`),
   `:port` (explicit wins), `:config_path` (port fallback), `:disk`,
   `:udp`, `:supervisor` (default `TorrentClient.SessionSupervisor`),
-  `:announce_timeout` ms (default 10 000), `:announce_retry_backoffs`
+  `:announce_timeout` ms (default 35 000: fits two BEP-15 UDP round
+  trips), `:announce_retry_backoffs`
   (default 15/30/60/120 s), `:dht` (default true: run a DHT node alongside
   the session), `:dht_name`, `:dht_port`, `:dht_bootstrap_nodes`,
   `:dht_lookup_timeout` ms (default 12 000), `:dht_cache_path` (defaults
@@ -139,7 +140,7 @@ defmodule TorrentClient.Session do
        udp: Keyword.get(opts, :udp, TorrentClient.Udp),
        supervisor: supervisor,
        dht: start_dht(opts, supervisor),
-       announce_timeout: Keyword.get(opts, :announce_timeout, 10_000),
+       announce_timeout: Keyword.get(opts, :announce_timeout, 35_000),
        announce_retry_backoffs:
          Keyword.get(opts, :announce_retry_backoffs, @default_announce_retry_backoffs),
        dht_lookup_timeout: Keyword.get(opts, :dht_lookup_timeout, 12_000),

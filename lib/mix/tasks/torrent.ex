@@ -13,6 +13,10 @@ defmodule Mix.Tasks.Torrent do
       mix torrent forget ID_OR_PATH
       mix torrent remove ID_OR_PATH [--yes] [--dry-run]
 
+  `--timeout` bounds one tracker round (default 35 000 ms: slow public
+  UDP trackers need two long round trips); the DHT lookup runs alongside
+  on its own budget.
+
   Prepend `--log-level <debug|info|warning|error>` (or `--log-level=<lvl>`)
   to any command to set the console log level; it defaults to `info`.
   The file log always records debug-and-up regardless of the flag, e.g.
@@ -115,7 +119,7 @@ defmodule Mix.Tasks.Torrent do
     ensure_session()
 
     add_opts =
-      [base_dir: opts[:dir], announce_timeout: opts[:timeout] || 10_000]
+      [base_dir: opts[:dir], announce_timeout: opts[:timeout] || 35_000]
       |> Enum.reject(fn {_k, v} -> is_nil(v) end)
 
     id =
