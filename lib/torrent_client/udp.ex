@@ -8,21 +8,6 @@ defmodule TorrentClient.Udp do
   @behaviour TorrentClient.UdpBehaviour
 
   @impl true
-  def send_recv(host, port, packet, timeout_ms) do
-    with {:ok, socket} <- :gen_udp.open(0, [:binary, active: false]),
-         :ok <- :gen_udp.send(socket, String.to_charlist(host), port, packet) do
-      result =
-        case :gen_udp.recv(socket, 0, timeout_ms) do
-          {:ok, {address, _port, data}} -> {:ok, %{family: family(address), data: data}}
-          {:error, _} = error -> error
-        end
-
-      :gen_udp.close(socket)
-      result
-    end
-  end
-
-  @impl true
   def exchange(host, port, first, cont, timeout_ms) do
     with {:ok, socket} <- :gen_udp.open(0, [:binary, active: false]) do
       result = legs(socket, String.to_charlist(host), port, first, cont, timeout_ms)

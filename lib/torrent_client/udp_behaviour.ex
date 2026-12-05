@@ -5,15 +5,6 @@ defmodule TorrentClient.UdpBehaviour do
   `TorrentClient.UdpMock`.
   """
 
-  @doc "Send a datagram and wait for the reply, up to timeout_ms."
-  @callback send_recv(
-              host :: String.t(),
-              port :: pos_integer(),
-              packet :: binary(),
-              timeout_ms :: pos_integer()
-            ) ::
-              {:ok, %{family: :inet | :inet6, data: binary()}} | {:error, term()}
-
   @doc """
   Run a two-leg exchange over one socket: send `first`, feed its reply
   to `cont`, send the resulting second packet on the same socket.

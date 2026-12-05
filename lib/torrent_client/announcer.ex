@@ -1,98 +1,17 @@
 defmodule TorrentClient.Announcer do
   @moduledoc """
-  Interval-driven re-announce worker. Walks announce tiers in order (UDP via
-  the injected transport, HTTP via the requests seam), failing over on
-  error and re-announcing every interval. Supervised: crash restarts it,
-  state rebuilds from the next cycle.
-
-  `announce_all/3` is the bounded whole-announce: every tracker queried
-  concurrently, peers merged as answers land, resolving within the timeout
-  even when trackers black-hole. Used for initial peer acquisition; the
-  supervised cycle keeps the sequential tier walk.
+  Bounded whole-announce queries: `announce_all/3` hits every tracker
+  concurrently (UDP via the injected transport, HTTP via the requests
+  seam) and merges peers as answers land, resolving within the timeout
+  even when trackers black-hole. `query_once/2` is the single-URL
+  variant. Stateless by design: the session owns retry timing, so
+  nothing here survives a call.
   """
-
-  use GenServer
 
   require Logger
 
-  alias TorrentClient.{Backoff, TierState, UdpTracker}
   alias TorrentClient.Requests.Client, as: RequestsClient
-
-  def start_link(opts) do
-    tiers =
-      case Keyword.get(opts, :tracker_url) do
-        nil ->
-          opts |> Keyword.fetch!(:bento) |> Torrent.announce_tiers() |> shuffle_tiers()
-
-        url ->
-          [[url]]
-      end
-
-    state = %{
-      bento: Keyword.fetch!(opts, :bento),
-      info_hash: Keyword.fetch!(opts, :info_hash),
-      peer_id: Keyword.fetch!(opts, :peer_id),
-      port: Keyword.fetch!(opts, :port),
-      tiers: tiers,
-      tier_state: TierState.new(tiers),
-      interval_ms: Keyword.get(opts, :interval_ms, 60_000),
-      udp: Keyword.get(opts, :udp, TorrentClient.Udp),
-      key: :rand.uniform(0xFFFFFFFF),
-      peers: [],
-      failures: 0,
-      started: false
-    }
-
-    name_opts =
-      case Keyword.get(opts, :name) do
-        nil -> []
-        name -> [name: name]
-      end
-
-    GenServer.start_link(__MODULE__, state, name_opts)
-  end
-
-  @impl true
-  def init(state) do
-    send(self(), :announce)
-    {:ok, state}
-  end
-
-  @impl true
-  def handle_info(:announce, state) do
-    {state, delay} = cycle(state)
-    Process.send_after(self(), :announce, delay)
-    {:noreply, state}
-  end
-
-  defp cycle(state) do
-    case TierState.next(state.tier_state) do
-      {:error, :exhausted} ->
-        delay = Backoff.delay(state.failures, state.interval_ms, state.interval_ms * 8)
-        state = %{state | tier_state: TierState.new(state.tiers), failures: state.failures + 1}
-        {state, delay}
-
-      {:ok, url, tier_state} ->
-        state = %{state | tier_state: tier_state}
-
-        case announce(state, url) do
-          {:ok, %{peers: peers, interval: interval}} ->
-            {:ok, tier_state} = TierState.report(tier_state, :ok, url)
-
-            {%{
-               state
-               | tier_state: tier_state,
-                 peers: peers,
-                 started: true,
-                 failures: 0
-             }, max(state.interval_ms, interval * 1_000)}
-
-          {:error, _} ->
-            {:ok, tier_state} = TierState.report(tier_state, :error, url)
-            cycle(%{state | tier_state: tier_state})
-        end
-    end
-  end
+  alias TorrentClient.UdpTracker
 
   defp announce(state, url) do
     case URI.parse(url).scheme do
@@ -192,8 +111,6 @@ defmodule TorrentClient.Announcer do
 
     announce(state, url)
   end
-
-  defp shuffle_tiers(tiers), do: Enum.map(tiers, &Enum.shuffle/1)
 
   @doc """
   Query every tracker concurrently and merge peers as answers land.
