@@ -931,4 +931,18 @@ defmodule TorrentClient.SessionTest do
         Process.sleep(50) && assert_poll(find, verified, deadline)
     end
   end
+
+  test "out-of-range announce keys fail the add", %{tmp: tmp, session: session} do
+    {path, _info, _data} = craft(tmp, "key", 1)
+    base = Path.join(tmp, "key")
+    too_big = 0xFFFFFFFF + 1
+
+    assert {:error, {:invalid_key, -1}} =
+             Session.add_torrent(path, [base_dir: base, key: -1], session)
+
+    assert {:error, {:invalid_key, ^too_big}} =
+             Session.add_torrent(path, [base_dir: base, key: too_big], session)
+
+    assert Session.status(session) == []
+  end
 end
