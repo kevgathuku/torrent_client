@@ -22,6 +22,8 @@ defmodule TorrentClient.Webseed do
   budget, which eventually skips the webseed).
   """
 
+  require Logger
+
   @doc """
   File URL for one layout entry under `base`, or `:error` when the base
   cannot address this torrent (a non-directory base with a multi-file
@@ -101,7 +103,12 @@ defmodule TorrentClient.Webseed do
            {:ok, data} <- slice_body(status, body, file_offset, length) do
         {:ok, data}
       else
-        _ -> nil
+        failure ->
+          Logger.debug(
+            "webseed slice miss: base=#{base} range=#{range} reason=#{inspect(failure)}"
+          )
+
+          nil
       end
     end)
   end
