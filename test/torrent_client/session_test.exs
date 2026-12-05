@@ -877,4 +877,58 @@ defmodule TorrentClient.SessionTest do
     assert System.monotonic_time(:millisecond) - started < 4_000
     assert %{status: :downloading} = Enum.find(Session.status(session), &(&1.id == id))
   end
+
+  test "stray messages leave entries intact", %{tmp: tmp, session: session} do
+    {path, _info, _data} = craft(tmp, "stray", 1)
+    base = Path.join(tmp, "stray")
+
+    assert {:ok, id} =
+             Session.add_torrent(path, [base_dir: base, peers: [blackhole()]], session)
+
+    assert %{status: :downloading} = await_status(session, id, :downloading)
+
+    send(session, {:block_progress, 0})
+    send(session, :unexpected)
+
+    assert %{status: :downloading, id: ^id} =
+             Enum.find(Session.status(session), &(&1.id == id))
+
+    assert Process.alive?(session)
+  end
+
+  test "live progress is visible; stale progress is ignored", %{tmp: tmp, session: session} do
+    {path, _info, _data} = craft(tmp, "lp", 2)
+    base = Path.join(tmp, "lp")
+
+    assert {:ok, id} =
+             Session.add_torrent(path, [base_dir: base, peers: [blackhole()]], session)
+
+    assert %{status: :downloading} = await_status(session, id, :downloading)
+    raw = Base.decode16!(id)
+
+    send(session, {:piece_progress, raw, %{verified: 1, total: 2}})
+    assert_poll(fn -> Enum.find(Session.status(session), &(&1.id == id)) end, 1)
+
+    send(session, {:piece_progress, raw, %{verified: 2, total: 99}})
+    send(session, {:piece_progress, <<0::160>>, %{verified: 1, total: 2}})
+    Process.sleep(100)
+
+    assert %{verified: 1} = Enum.find(Session.status(session), &(&1.id == id))
+  end
+
+  defp assert_poll(find, verified, deadline \\ nil) do
+    deadline = deadline || System.monotonic_time(:millisecond) + 5_000
+    entry = find.()
+
+    cond do
+      match?(%{verified: ^verified}, entry) ->
+        entry
+
+      System.monotonic_time(:millisecond) > deadline ->
+        raise "timed out waiting for verified=#{verified}: #{inspect(entry)}"
+
+      true ->
+        Process.sleep(50) && assert_poll(find, verified, deadline)
+    end
+  end
 end

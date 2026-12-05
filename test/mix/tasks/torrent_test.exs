@@ -251,4 +251,24 @@ defmodule Mix.Tasks.TorrentTest do
     assert_raise Mix.Error, ~r/not_found/, fn -> @task.run(["remove", "nope", "--yes"]) end
     assert_raise Mix.Error, ~r/usage/, fn -> @task.run(["remove"]) end
   end
+
+  test "status filter matches session addressing" do
+    a = %{id: "01" <> String.duplicate("A", 38), path: "a.torrent"}
+    b = %{id: "02" <> String.duplicate("B", 38), path: "b.torrent"}
+    entries = [a, b]
+
+    assert @task.filter_status(entries, a.id) == [a]
+    assert @task.filter_status(entries, "01") == [a]
+    assert @task.filter_status(entries, "b.torrent") == [b]
+  end
+
+  test "ambiguous status prefixes show nothing" do
+    a = %{id: "0" <> String.duplicate("A", 39), path: "a.torrent"}
+    b = %{id: "0" <> String.duplicate("B", 39), path: "b.torrent"}
+    entries = [a, b]
+
+    assert @task.filter_status(entries, "0") == []
+    assert @task.filter_status(entries, "missing.torrent") == []
+    assert @task.filter_status(entries, :atom) == []
+  end
 end
