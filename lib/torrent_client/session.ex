@@ -52,7 +52,9 @@ defmodule TorrentClient.Session do
   `:announce_timeout` ms (default 10 000), `:announce_retry_backoffs`
   (default 15/30/60/120 s), `:dht` (default true: run a DHT node alongside
   the session), `:dht_name`, `:dht_port`, `:dht_bootstrap_nodes`,
-  `:dht_lookup_timeout` ms (default 12 000), plus coordinator pass-throughs
+  `:dht_lookup_timeout` ms (default 12 000), `:dht_cache_path` (defaults
+  to a per-user cache file; nil disables persistence), plus
+  coordinator pass-throughs
   (`:max_peers`, `:max_inflight`, `:recv_timeout`, `:piece_timeout`,
   `:watchdog_timeout`, `:encryption`, `:transport`).
   """
@@ -506,7 +508,17 @@ defmodule TorrentClient.Session do
   defp start_dht(opts, supervisor) do
     if Keyword.get(opts, :dht, true) do
       name = Keyword.get(opts, :dht_name, TorrentClient.DhtServer)
-      server_opts = [name: name, port: Keyword.get(opts, :dht_port, 0)]
+
+      server_opts = [
+        name: name,
+        port: Keyword.get(opts, :dht_port, 0),
+        dht_cache_path:
+          Keyword.get(
+            opts,
+            :dht_cache_path,
+            Application.get_env(:torrent_client, :dht_cache_path, default_cache_path())
+          )
+      ]
 
       server_opts =
         case Keyword.fetch(opts, :dht_bootstrap_nodes) do
@@ -940,6 +952,15 @@ defmodule TorrentClient.Session do
         if(entry.peers, do: [peers: entry.peers], else: [])
 
     start_torrent(state, entry.path, opts)
+  end
+
+  # Warm restarts: learned nodes persist in a per-user cache file so a
+  # fresh boot skips cold bootstrap against possibly-dead routers.
+  defp default_cache_path do
+    case System.user_home() do
+      nil -> nil
+      home -> Path.join([home, ".cache", "torrent_client", "dht.dat"])
+    end
   end
 
   # Validate every target before deleting any: a path that no longer

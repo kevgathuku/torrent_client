@@ -95,8 +95,48 @@ defmodule TorrentClient.DhtServerTest do
   end
 
   test "peers_for reads empty when nobody answers" do
-    {server, _} = start_server(bootstrap_nodes: [{127, 0, 0, 1, 1}])
+    {server, _} = start_server(bootstrap_nodes: [{{127, 0, 0, 1}, 1}])
     task = DhtServer.peers_for(server, :crypto.strong_rand_bytes(20), lookup_timeout: 1_000)
     assert {:ok, %{peers: []}} = Task.await(task, 5_000)
+  end
+
+  test "learned nodes persist across restarts" do
+    dir = Path.join(System.tmp_dir(), "dht_cache_#{:erlang.unique_integer([:positive])}")
+    File.mkdir_p!(dir)
+    on_exit(fn -> File.rm_rf!(dir) end)
+    cache = Path.join(dir, "dht.dat")
+
+    name1 = :"dht_c1_#{:erlang.unique_integer([:positive])}"
+    {:ok, _} = DhtServer.start_link(name: name1, port: 0, dht_cache_path: cache)
+    me = :binary.copy(<<"M">>, 20)
+
+    nodes =
+      for i <- 1..30 do
+        {:node, :binary.copy(<<i>>, 20), {127, 0, 0, 1}, 6000 + i}
+      end
+
+    GenServer.cast(name1, {:learn, nodes})
+    task = DhtServer.peers_for(name1, me, lookup_timeout: 100)
+    Task.await(task, 5_000)
+    GenServer.stop(name1)
+    assert File.exists?(cache)
+
+    name2 = :"dht_c2_#{:erlang.unique_integer([:positive])}"
+    {:ok, _} = DhtServer.start_link(name: name2, port: 0, dht_cache_path: cache)
+    {:ok, port} = DhtServer.port(name2)
+    {:ok, sock} = :gen_udp.open(0, [:binary, active: false])
+    txid = :crypto.strong_rand_bytes(2)
+
+    :ok =
+      :gen_udp.send(
+        sock,
+        {127, 0, 0, 1},
+        port,
+        Dht.encode_query(txid, "find_node", %{"id" => me, "target" => me})
+      )
+
+    assert {:ok, {_, _, packet}} = :gen_udp.recv(sock, 0, 2_000)
+    assert {:response, ^txid, %{"nodes" => bin}} = Dht.decode_packet(packet)
+    assert byte_size(bin) > 0
   end
 end

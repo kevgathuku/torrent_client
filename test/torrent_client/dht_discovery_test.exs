@@ -49,7 +49,8 @@ defmodule TorrentClient.DhtDiscoveryTest do
              announce_retry_backoffs: [50, 50],
              dht: true,
              dht_name: :"#{name}_dht",
-             dht_bootstrap_nodes: [{{127, 0, 0, 1}, dht_port}]
+             dht_bootstrap_nodes: [{{127, 0, 0, 1}, dht_port}],
+             dht_cache_path: Path.join(tmp, "dht-cache.dat")
            ]},
           id: name
         )

@@ -22,7 +22,7 @@ defmodule TorrentClient.DhtServer do
 
   @closest_nodes 8
 
-  @doc "Start the node. Opts: `:name`, `:port` (default 0), `:node_id`, `:bootstrap_nodes`."
+  @doc "Start the node. Opts: `:name`, `:port` (default 0), `:node_id`, `:bootstrap_nodes`, `:dht_cache_path` (nil disables persistence)."
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
     {name, opts} = Keyword.pop(opts, :name, __MODULE__)
@@ -57,15 +57,26 @@ defmodule TorrentClient.DhtServer do
   def init(opts) do
     port = Keyword.get(opts, :port, 0)
     node_id = Keyword.get(opts, :node_id, Dht.generate_id())
+    cache_path = Keyword.get(opts, :dht_cache_path)
 
     {:ok, socket} = :gen_udp.open(port, [:binary, active: true])
+
+    table =
+      Enum.reduce(load_cache(cache_path), DhtTable.new(node_id), fn node, table ->
+        case DhtTable.insert(table, node) do
+          {:ok, table} -> table
+          {:full, table} -> table
+        end
+      end)
 
     {:ok,
      %{
        socket: socket,
        node_id: node_id,
-       table: DhtTable.new(node_id),
-       bootstrap_nodes: Keyword.get(opts, :bootstrap_nodes, @default_bootstrap)
+       table: table,
+       bootstrap_nodes: Keyword.get(opts, :bootstrap_nodes, @default_bootstrap),
+       cache_path: cache_path,
+       learned_since_save: 0
      }}
   end
 
@@ -85,7 +96,19 @@ defmodule TorrentClient.DhtServer do
 
   @impl true
   def handle_cast({:learn, nodes}, state) when is_list(nodes) do
-    {:noreply, %{state | table: Enum.reduce(nodes, state.table, &learn(&2, &1))}}
+    table = Enum.reduce(nodes, state.table, &learn(&2, &1))
+    state = %{state | table: table, learned_since_save: state.learned_since_save + length(nodes)}
+    {:noreply, maybe_save(state)}
+  end
+
+  # Persisted nodes make the next boot warm: without a cache every
+  # restart replays cold bootstrap against possibly-dead routers.
+  @impl true
+  def terminate(_reason, %{cache_path: nil}), do: :ok
+
+  def terminate(_reason, state) do
+    save_cache(state)
+    :ok
   end
 
   @impl true
@@ -146,6 +169,53 @@ defmodule TorrentClient.DhtServer do
   end
 
   defp learn(state, _id, _ip, _port), do: state
+
+  # Throttled writes: a lookup can learn dozens of nodes at once.
+  defp maybe_save(%{cache_path: nil} = state), do: state
+
+  defp maybe_save(%{learned_since_save: n} = state) when n < 25, do: state
+
+  defp maybe_save(state) do
+    save_cache(state)
+    %{state | learned_since_save: 0}
+  end
+
+  defp save_cache(%{cache_path: path, table: table}) do
+    nodes =
+      table
+      |> DhtTable.closest(:binary.copy(<<255>>, 20), 200)
+      |> Enum.map(fn {:node, id, ip, port} ->
+        %{"id" => id, "ip" => to_string(:inet.ntoa(ip)), "port" => port}
+      end)
+
+    with :ok <- File.mkdir_p(Path.dirname(path)),
+         {:ok, bin} <- Bento.encode(%{"nodes" => nodes}) do
+      File.write(path, bin)
+    else
+      _ -> :ok
+    end
+  end
+
+  defp load_cache(nil), do: []
+
+  defp load_cache(path) do
+    with {:ok, bin} <- File.read(path),
+         {:ok, %{"nodes" => nodes}} <- Bento.decode(bin) do
+      Enum.flat_map(nodes, &parse_cached/1)
+    else
+      _ -> []
+    end
+  end
+
+  defp parse_cached(%{"id" => id, "ip" => ip, "port" => port})
+       when byte_size(id) == 20 and is_binary(ip) and is_integer(port) do
+    case :inet.parse_address(String.to_charlist(ip)) do
+      {:ok, addr} -> [{:node, id, addr, port}]
+      _ -> []
+    end
+  end
+
+  defp parse_cached(_), do: []
 
   defp learn(table, {:node, _id, _ip, _port} = node) do
     case DhtTable.insert(table, node) do
