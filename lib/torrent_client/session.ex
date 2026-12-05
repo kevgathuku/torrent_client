@@ -846,15 +846,11 @@ defmodule TorrentClient.Session do
         _ -> []
       end
 
-    # Tracker peers never wait on DHT: a live tracker keeps the add
-    # fast, while a dead one leaves the full budget for the DHT crawl.
-    dht_budget =
-      if tracker_peers == [],
-        do: state.dht_lookup_timeout,
-        else: min(state.dht_lookup_timeout, 3_000)
-
+    # Await the DHT crawl in full: add is async, so a slow crawl only
+    # delays the subtree start, never the caller — and a struggling
+    # entry needs the whole window, not a slice of it.
     dht =
-      case Task.yield(dht_task, dht_budget) || Task.shutdown(dht_task) do
+      case Task.yield(dht_task, state.dht_lookup_timeout + 5_000) || Task.shutdown(dht_task) do
         {:ok, peers} -> peers
         _ -> []
       end

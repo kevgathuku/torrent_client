@@ -83,18 +83,21 @@ defmodule TorrentClient.DhtLookup do
     end
   end
 
-  # Closest unqueried endpoints; unknown ids sort first so bootstraps
-  # are always probed and their real ids learned from the reply.
+  # Closest known nodes first, unknowns filling the leftover slots:
+  # bootstraps always get probed, but learned leads are never starved
+  # behind a long unknown list.
   defp take_closest(cands, queried, ih, alpha) do
-    cands
-    |> Enum.reject(fn {endpoint, _} -> MapSet.member?(queried, endpoint) end)
-    |> Enum.sort_by(fn {_endpoint, id} -> sort_key(id, ih) end)
-    |> Enum.take(alpha)
+    {unknown, known} =
+      cands
+      |> Enum.reject(fn {endpoint, _} -> MapSet.member?(queried, endpoint) end)
+      |> Enum.split_with(fn {_endpoint, id} -> id == :unknown end)
+
+    picked_known =
+      known |> Enum.sort_by(fn {_endpoint, id} -> Dht.distance(id, ih) end) |> Enum.take(alpha)
+
+    (picked_known ++ Enum.take(unknown, alpha - length(picked_known)))
     |> Enum.map(fn {endpoint, _} -> endpoint end)
   end
-
-  defp sort_key(:unknown, _ih), do: {0, 0}
-  defp sort_key(id, ih), do: {1, Dht.distance(id, ih)}
 
   defp round(ctx, endpoints, cands, queried, peers, learned) do
     pending =
@@ -124,6 +127,10 @@ defmodule TorrentClient.DhtLookup do
       )
 
     {cands, queried, peers, learned}
+  end
+
+  defp collect(_sock, pending, cands, peers, learned, _deadline) when map_size(pending) == 0 do
+    {cands, peers, learned}
   end
 
   defp collect(sock, pending, cands, peers, learned, deadline) do
@@ -192,6 +199,8 @@ defmodule TorrentClient.DhtLookup do
   defp resolve_all(bootstrap) do
     Enum.flat_map(bootstrap, &resolve_one/1)
   end
+
+  defp resolve_one({:node, _id, _ip, _port} = node), do: [node]
 
   defp resolve_one({ip, port}) when is_tuple(ip) and is_integer(port) do
     [{:node, :unknown, ip, port}]
