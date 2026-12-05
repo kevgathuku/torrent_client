@@ -5,8 +5,8 @@ defmodule TorrentClient.PeerWorker do
   Owned one-for-one by `TorrentClient.PeerSupervisor`; never registered, so
   many workers share one node. The worker performs no retries itself — any
   connect, handshake, or protocol failure stops the process and the
-  supervisor decides (transient child: abnormal exits restart bounded by the
-  supervisor's intensity, `:normal` completion never restarts).
+  coordinator requeues the piece and reassigns within its own budgets
+  (temporary child: never restarted, `:normal` or otherwise).
 
   Wire posture, per the ticket: assume choked until unchoked (requests go
   out only while unchoked), send `Interested` + `Unchoke` once the handshake
@@ -17,9 +17,8 @@ defmodule TorrentClient.PeerWorker do
 
   A per-piece deadline (default 30 s) unsticks dead peers: when it fires,
   the worker publishes the missing blocks to `:report_to` (the coordinator
-  requeues from that) and stops abnormally so the supervisor restarts it
-  within its intensity. A choke drops in-flight requests; the next unchoke
-  re-requests them (duplicates are idempotent).
+  requeues from that) and stops abnormally. A choke drops in-flight
+  requests; the next unchoke re-requests them (duplicates are idempotent).
   """
 
   use GenServer
@@ -95,10 +94,10 @@ defmodule TorrentClient.PeerWorker do
     GenServer.start_link(__MODULE__, opts)
   end
 
-  # Transient: `:normal` completion never restarts; abnormal exits restart
-  # via the supervisor, bounded by its intensity.
+  # Temporary: crashed workers are never restarted here; the coordinator
+  # requeues the piece and reassigns within its own failure budgets.
   def child_spec(opts) do
-    %{id: __MODULE__, start: {__MODULE__, :start_link, [opts]}, restart: :transient}
+    %{id: __MODULE__, start: {__MODULE__, :start_link, [opts]}, restart: :temporary}
   end
 
   @impl true
@@ -438,8 +437,7 @@ defmodule TorrentClient.PeerWorker do
   end
 
   # Give up with the missing set published: the report lets the coordinator
-  # requeue exactly these blocks, and the abnormal reason restarts the worker
-  # within the supervisor's intensity for transient blips.
+  # requeue exactly these blocks for another worker.
   defp give_up(state) do
     missing =
       for {begin, length} <- state.blocks, not Map.has_key?(state.received, begin) do

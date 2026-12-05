@@ -1,7 +1,8 @@
 defmodule PeerSupervisorTest do
   @moduledoc """
   The peer supervisor through the real supervisor: unnamed children,
-  crash restarts with a fresh worker, and a bounded restart storm.
+  crashed workers stay down, and crash storms never take the supervisor
+  down.
   """
   use ExUnit.Case, async: true
 
@@ -33,19 +34,6 @@ defmodule PeerSupervisorTest do
     pid
   end
 
-  defp await_new_child(supervisor, old_pid) do
-    Enum.reduce_while(1..100, nil, fn _, _ ->
-      case DynamicSupervisor.which_children(supervisor) do
-        [{_, ^old_pid, _, _}] ->
-          Process.sleep(20)
-          {:cont, nil}
-
-        [{_, pid, _, _}] ->
-          {:halt, pid}
-      end
-    end)
-  end
-
   test "starts unnamed workers" do
     stub(TorrentClient.NetworkMock, :connect, fn _peer ->
       receive do
@@ -61,42 +49,32 @@ defmodule PeerSupervisorTest do
     assert child_pid(supervisor) == pid
   end
 
-  test "crashed workers restart under the supervisor" do
-    {:ok, counter} = Agent.start_link(fn -> 0 end)
-
-    # First connection hands back a dead socket (the worker stops
-    # fail-closed); the restarted worker blocks, so no storm follows.
-    stub(TorrentClient.NetworkMock, :connect, fn _peer ->
-      if Agent.get_and_update(counter, &{&1, &1 + 1}) == 0 do
-        {:ok, :bogus}
-      else
-        receive do
-        after
-          5_000 -> {:error, :hang}
-        end
-      end
-    end)
+  test "crashed workers stay down; the supervisor stays up" do
+    stub(TorrentClient.NetworkMock, :connect, fn _peer -> {:ok, :bogus} end)
 
     supervisor = start_supervised!(PeerSupervisor)
     {:ok, pid} = PeerSupervisor.start_peer(supervisor, worker_opts())
     ref = Process.monitor(pid)
 
     assert_receive {:DOWN, ^ref, :process, ^pid, {:send_failed, :badarg}}, 2_000
+    Process.sleep(100)
 
-    new_pid = await_new_child(supervisor, pid)
-    assert is_pid(new_pid) and new_pid != pid
-    assert Process.alive?(new_pid)
+    assert DynamicSupervisor.which_children(supervisor) == []
+    assert Process.alive?(supervisor)
   end
 
-  test "restart storm is bounded by the supervisor intensity" do
+  test "crash storms never take the supervisor down" do
     stub(TorrentClient.NetworkMock, :connect, fn _peer -> {:ok, :bogus} end)
 
-    Process.flag(:trap_exit, true)
-    {:ok, supervisor} = PeerSupervisor.start_link()
-    ref = Process.monitor(supervisor)
+    supervisor = start_supervised!(PeerSupervisor)
 
-    {:ok, _pid} = PeerSupervisor.start_peer(supervisor, worker_opts())
+    for _ <- 1..10 do
+      {:ok, _pid} = PeerSupervisor.start_peer(supervisor, worker_opts())
+    end
 
-    assert_receive {:DOWN, ^ref, :process, ^supervisor, :shutdown}, 5_000
+    Process.sleep(500)
+
+    assert DynamicSupervisor.which_children(supervisor) == []
+    assert Process.alive?(supervisor)
   end
 end
