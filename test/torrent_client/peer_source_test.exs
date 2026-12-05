@@ -9,8 +9,8 @@ defmodule TorrentClient.PeerSourceTest do
   use ExUnit.Case, async: true
   use ExUnitProperties
 
-  alias TorrentClient.PeerSource
   alias DownloadState
+  alias TorrentClient.PeerSource
 
   defp peer(id), do: %{addr: id}
 
