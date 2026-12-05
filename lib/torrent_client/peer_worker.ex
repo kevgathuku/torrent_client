@@ -18,7 +18,8 @@ defmodule TorrentClient.PeerWorker do
   A per-piece deadline (default 30 s) unsticks dead peers: when it fires,
   the worker publishes the missing blocks to `:report_to` (the coordinator
   requeues from that) and stops abnormally. A choke drops in-flight
-  requests; the next unchoke re-requests them (duplicates are idempotent).
+  requests; the next unchoke re-requests them (duplicates are idempotent)
+  and grants fresh patience windows.
   """
 
   use GenServer
@@ -548,12 +549,20 @@ defmodule TorrentClient.PeerWorker do
         # choke, and duplicate blocks are idempotent.
         inflight = if match?(%Unchoke{}, message), do: [], else: state.inflight
         state = %{state | peer_state: peer_state, inflight: inflight}
+        # An unchoke grants fresh patience: timeouts measure a peer that
+        # had its chance and sent nothing, not one still waiting for it.
+        state = if match?(%Unchoke{}, message), do: fresh_window(state), else: state
         report_availability(state, message)
         serve(state)
 
       {:error, reason} ->
         {:stop, reason, state}
     end
+  end
+
+  defp fresh_window(state) do
+    now = state.clock.monotonic_ms()
+    %{state | served_at: now, deadline_at: now + state.piece_timeout}
   end
 
   # The coordinator plans rarest-first from these; only bitfield and
