@@ -37,6 +37,11 @@ defmodule TorrentClient.Session do
   # the subtree), so a small budget is plenty before giving up.
   @max_subtree_restarts 3
 
+  # Announce retries while an entry has made no progress: a torrent that
+  # never started is not finished. Trackers flap; a few spaced re-announces
+  # heal transient outages without ever spinning forever.
+  @default_announce_retry_backoffs [15_000, 30_000, 60_000, 120_000]
+
   @type torrent_id :: String.t()
   @type status :: :downloading | :paused | :complete | :stalled | :exhausted
 
@@ -44,7 +49,8 @@ defmodule TorrentClient.Session do
   Start the session. Opts: `:name` (default `TorrentClient.Session`),
   `:port` (explicit wins), `:config_path` (port fallback), `:disk`,
   `:udp`, `:supervisor` (default `TorrentClient.SessionSupervisor`),
-  `:announce_timeout` ms (default 10 000), plus coordinator pass-throughs
+  `:announce_timeout` ms (default 10 000), `:announce_retry_backoffs`
+  (default 15/30/60/120 s), plus coordinator pass-throughs
   (`:max_peers`, `:max_inflight`, `:recv_timeout`, `:piece_timeout`,
   `:watchdog_timeout`, `:encryption`, `:transport`).
   """
@@ -128,6 +134,8 @@ defmodule TorrentClient.Session do
        udp: Keyword.get(opts, :udp, TorrentClient.Udp),
        supervisor: Keyword.get(opts, :supervisor, TorrentClient.SessionSupervisor),
        announce_timeout: Keyword.get(opts, :announce_timeout, 10_000),
+       announce_retry_backoffs:
+         Keyword.get(opts, :announce_retry_backoffs, @default_announce_retry_backoffs),
        coord_opts:
          Keyword.take(opts, [
            :max_peers,
@@ -277,6 +285,33 @@ defmodule TorrentClient.Session do
     end
   end
 
+  # A re-announce timer fires: another attempt only while the entry is
+  # still waiting with no progress. Paused, completed, progressed, or
+  # re-added entries drop the stale timer.
+  def handle_info({:retry_announce, raw, gen}, state) do
+    case Map.fetch(state.torrents, raw) do
+      {:ok, %{retry_gen: ^gen, status: :downloading} = entry}
+      when entry.verified == entry.initial_verified ->
+        torrent = %{
+          hashes: Torrent.get_piece_hashes(entry.bento),
+          verified:
+            Disk.load_verified(state.disk, entry.base_dir, %{
+              info_hash: entry.raw,
+              total: entry.total,
+              piece_length: piece_length(entry.info)
+            }),
+          peers: nil
+        }
+
+        Logger.info("Torrent #{entry.id} re-announcing (#{entry.retries_left} left)")
+        {:ok, _id, state} = start_announce(state, entry, torrent)
+        {:noreply, state}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   # Session survives unexpected messages with entries intact.
   def handle_info(msg, state) do
     Logger.debug("Session ignored unexpected message: #{inspect(msg)}")
@@ -355,16 +390,51 @@ defmodule TorrentClient.Session do
 
         entry = publish_progress(entry, report, progress)
 
-        {:noreply,
-         %{
-           state
-           | torrents:
-               Map.put(state.torrents, raw, %{entry | status: status, sup: nil, sup_ref: nil})
-         }}
+        if retryable?(report, entry) do
+          entry = %{entry | status: :downloading, sup: nil, sup_ref: nil}
+          {:noreply, schedule_retry(state, raw, entry)}
+        else
+          {:noreply,
+           %{
+             state
+             | torrents:
+                 Map.put(state.torrents, raw, %{entry | status: status, sup: nil, sup_ref: nil})
+           }}
+        end
 
       :error ->
         {:noreply, state}
     end
+  end
+
+  # A give-up with no progress since add is a never-started torrent, not
+  # a finished one: trackers flap, so re-announce on a bounded backoff
+  # instead of going terminal. Anything verified keeps today's terminal
+  # semantics; completion is never retried.
+  defp retryable?(:torrent_complete, _entry), do: false
+  defp retryable?(_report, %{status: status}) when status != :downloading, do: false
+  defp retryable?(_report, %{retries_left: 0}), do: false
+  defp retryable?(_report, %{verified: v, initial_verified: v}), do: true
+  defp retryable?(_report, _entry), do: false
+
+  # Arm the next re-announce: one backoff step per attempt, bounded by
+  # the schedule. Stale timers die on the generation check in the
+  # timer handler above.
+  defp schedule_retry(state, raw, %{retries_left: left} = entry) when left > 0 do
+    backoffs = state.announce_retry_backoffs
+    delay = Enum.at(backoffs, length(backoffs) - left, List.last(backoffs))
+    gen = entry.retry_gen + 1
+    Process.send_after(self(), {:retry_announce, raw, gen}, delay)
+
+    put_in(state.torrents[raw], %{entry | retries_left: left - 1, retry_gen: gen})
+  end
+
+  defp schedule_retry(state, raw, entry) do
+    %{
+      state
+      | torrents:
+          Map.put(state.torrents, raw, %{entry | status: :exhausted, sup: nil, sup_ref: nil})
+    }
   end
 
   # Keep the progress the crashed attempt published: a give-up report
@@ -463,6 +533,9 @@ defmodule TorrentClient.Session do
         restarts: 0,
         status: :downloading,
         verified: length(verified),
+        initial_verified: length(verified),
+        retries_left: length(state.announce_retry_backoffs),
+        retry_gen: 0,
         total: length(hashes)
       }
 
@@ -556,10 +629,12 @@ defmodule TorrentClient.Session do
   end
 
   # No peers anywhere (static or announced) and no webseed URLs is not
-  # a failed add: the entry waits exhausted until resume re-announces
-  # into a live swarm. Webseeds alone still start a coordinator.
+  # a failed add: the entry keeps downloading and re-announces on a
+  # bounded backoff, so transient tracker outages heal without a manual
+  # resume. Webseeds alone still start a coordinator.
   defp start_subtree(state, %{webseed_urls: []} = entry, %{peers: []}) do
-    {:ok, entry.id, put_in(state.torrents[entry.raw], %{entry | status: :exhausted})}
+    Logger.info("Torrent #{entry.id} waiting for peers; re-announcing")
+    {:ok, entry.id, schedule_retry(state, entry.raw, entry)}
   end
 
   defp start_subtree(state, entry, torrent) do
@@ -752,12 +827,19 @@ defmodule TorrentClient.Session do
   end
 
   defp pause_entry(state, raw, %{sup: nil} = entry) do
-    put_in(state.torrents[raw], %{entry | status: :paused})
+    put_in(state.torrents[raw], %{entry | status: :paused, retry_gen: entry.retry_gen + 1})
   end
 
   defp pause_entry(state, raw, entry) do
     stop_sup(state, entry)
-    put_in(state.torrents[raw], %{entry | status: :paused, sup: nil, sup_ref: nil})
+
+    put_in(state.torrents[raw], %{
+      entry
+      | status: :paused,
+        sup: nil,
+        sup_ref: nil,
+        retry_gen: entry.retry_gen + 1
+    })
   end
 
   defp resume_entry(_state, _raw, %{status: :downloading}) do

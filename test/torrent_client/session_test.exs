@@ -405,19 +405,16 @@ defmodule TorrentClient.SessionTest do
     assert %{status: :complete} = await_status(session, id, :complete, 5_000)
   end
 
-  test "unreachable trackers wait exhausted instead of failing the add", %{
-    session: session,
-    tmp: tmp
-  } do
+  test "unreachable trackers retry, then wait exhausted", %{sup: sup, tmp: tmp} do
     # UDP bypasses the test env's HTTP announce stub, so the dead port
-    # exercises the real all-trackers-failed path. The announce fallback
-    # (`{:error, _} -> []`) stays uncovered on purpose: tiers always yield
-    # at least one URL, so announce_all can only fail on [], which this
-    # path never passes — the arm is fail-closed insurance, not live logic.
+    # exercises the real all-trackers-failed path. Short backoffs stand in
+    # for the production schedule; the add itself never fails.
+    session = start_session(sup, announce_retry_backoffs: [100, 100])
     {path, _info, _data} = craft(tmp, "e", 1, "udp://127.0.0.1:9/announce")
     base = Path.join(tmp, "e")
 
     assert {:ok, id} = Session.add_torrent(path, [base_dir: base], session)
+    assert %{status: :downloading} = Enum.find(Session.status(session), &(&1.id == id))
     assert %{status: :exhausted} = await_status(session, id, :exhausted, 5_000)
   end
 
@@ -572,7 +569,8 @@ defmodule TorrentClient.SessionTest do
     session =
       start_supervised!(
         Supervisor.child_spec(
-          {Session, [name: name, supervisor: sup, max_peers: 2]},
+          {Session,
+           [name: name, supervisor: sup, max_peers: 2, announce_retry_backoffs: [100, 100]]},
           id: name
         )
       )
@@ -589,12 +587,9 @@ defmodule TorrentClient.SessionTest do
   end
 
   test "terminal reports stop the subtree and update status; unknown and skipped reports are ignored",
-       %{
-         session: session,
-         sup: sup,
-         tmp: tmp
-       } do
-    {path, _info, _data} = craft(tmp, "rep", 1)
+       %{sup: sup, tmp: tmp} do
+    session = start_session(sup, announce_retry_backoffs: [100, 100])
+    {path, _info, _data} = craft(tmp, "rep", 1, "udp://127.0.0.1:9/announce")
     base = Path.join(tmp, "rep")
 
     assert {:ok, id} = Session.add_torrent(path, [base_dir: base, peers: [blackhole()]], session)
@@ -603,10 +598,10 @@ defmodule TorrentClient.SessionTest do
     send(session, {:peer_skipped, {{1, 2, 3, 4}, 5}})
     assert %{status: :downloading} = TorrentSeeds.await_status(session, id, :downloading, 5_000)
 
+    # A zero-progress give-up re-announces instead of going terminal: the
+    # entry stays downloading, then exhausts once retries run out.
     send(session, {:download_stalled, raw})
-    assert %{status: :stalled} = TorrentSeeds.await_status(session, id, :stalled, 5_000)
-
-    send(session, {:swarm_exhausted, raw})
+    assert %{status: :downloading} = Enum.find(Session.status(session), &(&1.id == id))
     assert %{status: :exhausted} = TorrentSeeds.await_status(session, id, :exhausted, 5_000)
     # The lingering supervisor is gone: names freed, nothing dialing.
     assert [] = DynamicSupervisor.which_children(sup)
@@ -656,7 +651,8 @@ defmodule TorrentClient.SessionTest do
     assert [] = Session.status(session)
   end
 
-  test "pause and resume work on waiting entries", %{session: session, tmp: tmp} do
+  test "pause and resume work on waiting entries", %{sup: sup, tmp: tmp} do
+    session = start_session(sup, announce_retry_backoffs: [100, 100])
     {path, _info, _data} = craft(tmp, "w", 1, "udp://127.0.0.1:9/announce")
     base = Path.join(tmp, "w")
 
@@ -769,7 +765,7 @@ defmodule TorrentClient.SessionTest do
 
   test "announces carry one stable key per torrent", %{sup: sup, tmp: tmp} do
     test = self()
-    session = start_session(sup)
+    session = start_session(sup, announce_retry_backoffs: [100, 100])
     track_port = start_tracker(test)
 
     {path, _info, _data} = craft(tmp, "key", 1, "udp://127.0.0.1:#{track_port}/announce")
@@ -944,5 +940,106 @@ defmodule TorrentClient.SessionTest do
              Session.add_torrent(path, [base_dir: base, key: too_big], session)
 
     assert Session.status(session) == []
+  end
+
+  test "empty announces retry with backoff, then exhaust", %{sup: sup, tmp: tmp} do
+    {:ok, counter} = Agent.start_link(fn -> 0 end)
+    port = empty_tracker(counter)
+    session = start_session(sup, announce_retry_backoffs: [50, 50])
+
+    {path, _info, _data} = craft(tmp, "rt", 1, "udp://127.0.0.1:#{port}/announce")
+    base = Path.join(tmp, "rt")
+
+    assert {:ok, id} = Session.add_torrent(path, [base_dir: base], session)
+    assert %{status: :downloading} = await_status(session, id, :downloading, 2_000)
+    assert %{status: :exhausted} = await_status(session, id, :exhausted, 5_000)
+    assert Agent.get(counter, & &1) >= 3
+  end
+
+  test "pause cancels a scheduled re-announce", %{sup: sup, tmp: tmp} do
+    {:ok, counter} = Agent.start_link(fn -> 0 end)
+    port = empty_tracker(counter)
+    session = start_session(sup, announce_retry_backoffs: [400])
+
+    {path, _info, _data} = craft(tmp, "pr", 1, "udp://127.0.0.1:#{port}/announce")
+    base = Path.join(tmp, "pr")
+
+    assert {:ok, id} = Session.add_torrent(path, [base_dir: base], session)
+    assert %{status: :downloading} = await_status(session, id, :downloading, 2_000)
+
+    await_counter(counter, 1)
+    assert {:ok, ^id} = Session.pause(id, session)
+
+    Process.sleep(700)
+    assert Agent.get(counter, & &1) == 1
+    assert %{status: :paused} = Enum.find(Session.status(session), &(&1.id == id))
+  end
+
+  test "zero-progress give-up re-announces instead of going terminal", %{
+    sup: sup,
+    tmp: tmp
+  } do
+    {:ok, counter} = Agent.start_link(fn -> 0 end)
+    port = empty_tracker(counter)
+    session = start_session(sup, announce_retry_backoffs: [50, 50])
+
+    {path, _info, _data} = craft(tmp, "zg", 2, "udp://127.0.0.1:#{port}/announce")
+    base = Path.join(tmp, "zg")
+
+    assert {:ok, id} = Session.add_torrent(path, [base_dir: base], session)
+    raw = Base.decode16!(id)
+    assert %{status: :downloading} = await_status(session, id, :downloading, 2_000)
+    await_counter(counter, 1)
+
+    send(session, {:swarm_exhausted, raw, %{verified: 0, total: 2}})
+    Process.sleep(50)
+    assert %{status: :downloading} = Enum.find(Session.status(session), &(&1.id == id))
+
+    assert %{status: :exhausted} = await_status(session, id, :exhausted, 5_000)
+    assert Agent.get(counter, & &1) >= 2
+  end
+
+  defp await_counter(counter, n, deadline \\ nil) do
+    deadline = deadline || System.monotonic_time(:millisecond) + 5_000
+
+    cond do
+      Agent.get(counter, & &1) >= n ->
+        :ok
+
+      System.monotonic_time(:millisecond) > deadline ->
+        raise "timed out waiting for #{n} announces"
+
+      true ->
+        Process.sleep(20) && await_counter(counter, n, deadline)
+    end
+  end
+
+  # Loopback UDP tracker that counts announces and always answers with
+  # an empty swarm.
+  defp empty_tracker(counter) do
+    {:ok, sock} = :gen_udp.open(0, [:binary, active: false])
+    {:ok, port} = :inet.port(sock)
+    on_exit(fn -> :gen_udp.close(sock) end)
+    spawn(fn -> empty_loop(sock, counter) end)
+    port
+  end
+
+  defp empty_loop(sock, counter) do
+    case :gen_udp.recv(sock, 0, 5_000) do
+      {:ok, {ip, port, <<0x41727101980::64-big, 0::32-big, xid::32-big>>}} ->
+        :gen_udp.send(sock, ip, port, <<0::32-big, xid::32-big, 0x1234::64-big>>)
+        empty_loop(sock, counter)
+
+      {:ok, {ip, port, <<_conn::64-big, 1::32-big, xid::32-big, _rest::binary>>}} ->
+        Agent.update(counter, &(&1 + 1))
+        :gen_udp.send(sock, ip, port, <<1::32-big, xid::32-big, 0::32-big, 0::32-big, 0::32-big>>)
+        empty_loop(sock, counter)
+
+      {:error, :timeout} ->
+        empty_loop(sock, counter)
+
+      _ ->
+        :ok
+    end
   end
 end
