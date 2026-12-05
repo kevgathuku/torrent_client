@@ -141,9 +141,7 @@ defmodule Mix.Tasks.Torrent do
           Session.status()
 
         [want | _] ->
-          Enum.filter(Session.status(), fn entry ->
-            entry.id == want or entry.path == want or String.starts_with?(entry.id, want)
-          end)
+          filter_status(Session.status(), want)
       end
 
     Enum.each(entries, fn entry ->
@@ -152,6 +150,24 @@ defmodule Mix.Tasks.Torrent do
       )
     end)
   end
+
+  # Status uses the same addressing as pause/resume/forget.
+  # Ambiguous prefixes show nothing.
+  @doc false
+  def filter_status(entries, want) when is_binary(want) do
+    case Enum.filter(entries, &String.starts_with?(&1.id, want)) do
+      [one] ->
+        [one]
+
+      _ ->
+        case Enum.filter(entries, &(&1.path == want)) do
+          [one] -> [one]
+          _ -> []
+        end
+    end
+  end
+
+  def filter_status(_entries, _want), do: []
 
   # Resume restarts a known entry; for a torrent the session never saw
   # (fresh node after a kill, or a forgotten entry) it degrades to

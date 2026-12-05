@@ -263,6 +263,26 @@ defmodule TorrentClient.Session do
     end
   end
 
+  # Live download progress: status shows verified/total while downloading.
+  # Stale progress never overwrites an entry.
+  def handle_info({:piece_progress, raw, %{verified: verified, total: total}}, state) do
+    case Map.fetch(state.torrents, raw) do
+      {:ok, %{status: :downloading, total: ^total} = entry}
+      when is_integer(verified) and verified >= 0 and verified <= total ->
+        {:noreply,
+         %{state | torrents: Map.put(state.torrents, raw, %{entry | verified: verified})}}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  # Session survives unexpected messages with entries intact.
+  def handle_info(msg, state) do
+    Logger.debug("Session ignored unexpected message: #{inspect(msg)}")
+    {:noreply, state}
+  end
+
   defp find_by_sup_ref(state, ref) do
     Enum.find_value(state.torrents, :error, fn {raw, entry} ->
       if entry.sup_ref == ref, do: {:ok, raw, entry}

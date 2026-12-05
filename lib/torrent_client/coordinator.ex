@@ -270,6 +270,7 @@ defmodule TorrentClient.Coordinator do
       end
 
     state = note_progress(state)
+    notify_progress(state)
     cancel_duplicates(state, index)
     finish_or_assign(state)
   end
@@ -387,6 +388,12 @@ defmodule TorrentClient.Coordinator do
   defp report(state, reason) do
     progress = %{verified: MapSet.size(state.download.verified), total: state.total}
     if state.report_to, do: send(state.report_to, {reason, state.info_hash, progress})
+  end
+
+  # Live download progress: the session sees verified/total while downloading.
+  defp notify_progress(state) do
+    progress = %{verified: MapSet.size(state.download.verified), total: state.total}
+    if state.report_to, do: send(state.report_to, {:piece_progress, state.info_hash, progress})
   end
 
   defp finish(state) do
