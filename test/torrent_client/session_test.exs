@@ -60,7 +60,10 @@ defmodule TorrentClient.SessionTest do
           max_peers: 2,
           recv_timeout: 2_000,
           piece_timeout: 10_000,
-          watchdog_timeout: 5_000
+          watchdog_timeout: 5_000,
+          # Hermetic by default: DHT tests opt in explicitly with
+          # loopback bootstrap nodes.
+          dht: false
         ],
         extra
       )
@@ -173,7 +176,7 @@ defmodule TorrentClient.SessionTest do
 
     # Pause stops the restarted subtree, not the dead pid: no orphan left.
     assert {:ok, _} = Session.pause(id, session)
-    assert [] = DynamicSupervisor.which_children(sup)
+    assert_no_subtrees(sup)
   end
 
   test "a subtree that keeps dying lands a terminal exhausted entry", %{
@@ -205,7 +208,7 @@ defmodule TorrentClient.SessionTest do
     assert %{status: :exhausted, verified: 1, total: 2} =
              await_status(session, id, :exhausted, 10_000)
 
-    assert [] = DynamicSupervisor.which_children(sup)
+    assert_no_subtrees(sup)
     assert {:ok, %{verified: [0]}} = read_resume(base)
   end
 
@@ -245,6 +248,16 @@ defmodule TorrentClient.SessionTest do
 
   # Kill the torrent subtree supervisor (never auto-restarted: the
   # session owns the restart decision) and return the dead pid.
+  # No torrent subtrees left running: the daemon-wide DHT node is a
+  # permanent sibling and does not count.
+  defp assert_no_subtrees(sup) do
+    assert [] =
+             Enum.filter(
+               DynamicSupervisor.which_children(sup),
+               &match?({_, _, _, [TorrentClient.TorrentSupervisor]}, &1)
+             )
+  end
+
   # Dynamic children always report id :undefined, so match the modules.
   defp kill_subtree(sup) do
     [{_, old, _, [TorrentClient.TorrentSupervisor]}] =
@@ -604,7 +617,7 @@ defmodule TorrentClient.SessionTest do
     assert %{status: :downloading} = Enum.find(Session.status(session), &(&1.id == id))
     assert %{status: :exhausted} = TorrentSeeds.await_status(session, id, :exhausted, 5_000)
     # The lingering supervisor is gone: names freed, nothing dialing.
-    assert [] = DynamicSupervisor.which_children(sup)
+    assert_no_subtrees(sup)
     assert [] = Registry.lookup(TorrentClient.Registry, {raw, :coordinator})
     assert [] = Registry.lookup(TorrentClient.Registry, {raw, :peer_sup})
 

@@ -50,7 +50,9 @@ defmodule TorrentClient.Session do
   `:port` (explicit wins), `:config_path` (port fallback), `:disk`,
   `:udp`, `:supervisor` (default `TorrentClient.SessionSupervisor`),
   `:announce_timeout` ms (default 10 000), `:announce_retry_backoffs`
-  (default 15/30/60/120 s), plus coordinator pass-throughs
+  (default 15/30/60/120 s), `:dht` (default true: run a DHT node alongside
+  the session), `:dht_name`, `:dht_port`, `:dht_bootstrap_nodes`,
+  `:dht_lookup_timeout` ms (default 12 000), plus coordinator pass-throughs
   (`:max_peers`, `:max_inflight`, `:recv_timeout`, `:piece_timeout`,
   `:watchdog_timeout`, `:encryption`, `:transport`).
   """
@@ -123,6 +125,7 @@ defmodule TorrentClient.Session do
   def init(opts) do
     port = resolve_port(opts)
     Logger.debug("session starting on port #{port}")
+    supervisor = Keyword.get(opts, :supervisor, TorrentClient.SessionSupervisor)
 
     {:ok,
      %{
@@ -132,10 +135,12 @@ defmodule TorrentClient.Session do
        pending: %{},
        disk: Keyword.get(opts, :disk, Disk),
        udp: Keyword.get(opts, :udp, TorrentClient.Udp),
-       supervisor: Keyword.get(opts, :supervisor, TorrentClient.SessionSupervisor),
+       supervisor: supervisor,
+       dht: start_dht(opts, supervisor),
        announce_timeout: Keyword.get(opts, :announce_timeout, 10_000),
        announce_retry_backoffs:
          Keyword.get(opts, :announce_retry_backoffs, @default_announce_retry_backoffs),
+       dht_lookup_timeout: Keyword.get(opts, :dht_lookup_timeout, 12_000),
        coord_opts:
          Keyword.take(opts, [
            :max_peers,
@@ -495,6 +500,31 @@ defmodule TorrentClient.Session do
     end
   end
 
+  # One DHT node per daemon, owned by the session supervisor: a crash
+  # restarts it fresh, and a failed start degrades to tracker-only
+  # discovery instead of failing the session boot.
+  defp start_dht(opts, supervisor) do
+    if Keyword.get(opts, :dht, true) do
+      name = Keyword.get(opts, :dht_name, TorrentClient.DhtServer)
+      server_opts = [name: name, port: Keyword.get(opts, :dht_port, 0)]
+
+      server_opts =
+        case Keyword.fetch(opts, :dht_bootstrap_nodes) do
+          {:ok, nodes} -> Keyword.put(server_opts, :bootstrap_nodes, nodes)
+          :error -> server_opts
+        end
+
+      case DynamicSupervisor.start_child(supervisor, {TorrentClient.DhtServer, server_opts}) do
+        {:ok, _} ->
+          name
+
+        {:error, reason} ->
+          Logger.warning("DHT node failed to start (#{inspect(reason)}); tracker-only discovery")
+          nil
+      end
+    end
+  end
+
   # -- torrents ----------------------------------------------------------
 
   defp start_torrent(state, path, opts) do
@@ -560,7 +590,7 @@ defmodule TorrentClient.Session do
   defp start_announce(state, entry, torrent) do
     ref = make_ref()
     server = self()
-    edge = Map.take(state, [:peer_id, :port, :udp])
+    edge = Map.take(state, [:peer_id, :port, :udp, :dht, :dht_lookup_timeout])
 
     {_pid, mon} =
       spawn_monitor(fn -> send(server, {:announced, ref, announce_peers(edge, entry)}) end)
@@ -805,14 +835,59 @@ defmodule TorrentClient.Session do
       outcome
     end
 
-    case Announcer.announce_all(urls, query, timeout: timeout) do
-      {:ok, %{peers: peers}} ->
-        Logger.debug("announce for #{entry.id}: #{length(peers)} peers")
+    # Trackers and DHT race: whichever answers contributes peers, and a
+    # dead tracker never holds up DHT-discovered ones.
+    tracker_task = Task.async(fn -> Announcer.announce_all(urls, query, timeout: timeout) end)
+    dht_task = Task.async(fn -> dht_peers(state, entry) end)
+
+    tracker_peers =
+      case Task.await(tracker_task, timeout + 5_000) do
+        {:ok, %{peers: peers}} -> peers
+        _ -> []
+      end
+
+    # Tracker peers never wait on DHT: a live tracker keeps the add
+    # fast, while a dead one leaves the full budget for the DHT crawl.
+    dht_budget =
+      if tracker_peers == [],
+        do: state.dht_lookup_timeout,
+        else: min(state.dht_lookup_timeout, 3_000)
+
+    dht =
+      case Task.yield(dht_task, dht_budget) || Task.shutdown(dht_task) do
+        {:ok, peers} -> peers
+        _ -> []
+      end
+
+    peers = Enum.uniq_by(tracker_peers ++ dht, &{&1.ip_tuple, &1.port})
+    Logger.debug("announce for #{entry.id}: #{length(peers)} peers")
+    peers
+  end
+
+  # DHT peers ride the same announce path as tracker peers: plain
+  # `%Peer{}`s needing no coordinator branch. Disabled or dead DHT
+  # reads as no peers, never an error.
+  defp dht_peers(%{dht: nil}, _entry), do: []
+
+  defp dht_peers(state, entry) do
+    task =
+      TorrentClient.DhtServer.peers_for(state.dht, entry.raw,
+        lookup_timeout: state.dht_lookup_timeout
+      )
+
+    case Task.await(task, state.dht_lookup_timeout + 5_000) do
+      {:ok, %{peers: peers, nodes: learned}} ->
+        GenServer.cast(state.dht, {:learn, learned})
+        Logger.debug("dht for #{entry.id}: #{length(peers)} peers")
         peers
 
-      {:error, _} ->
+      _ ->
         []
     end
+  rescue
+    _ -> []
+  catch
+    _, _ -> []
   end
 
   defp announce_summary({:ok, %{peers: peers}}), do: "#{length(peers)} peers"

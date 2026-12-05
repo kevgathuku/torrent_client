@@ -1,0 +1,102 @@
+defmodule TorrentClient.DhtServerTest do
+  @moduledoc """
+  The DHT node against loopback scripted peers: answers pings and
+  routing queries, learns senders, and completes iterative lookups that
+  return usable peers.
+  """
+
+  use ExUnit.Case, async: true
+
+  alias TorrentClient.{Dht, DhtServer}
+
+  defp start_server(opts \\ []) do
+    name = :"dht_#{:erlang.unique_integer([:positive])}"
+    {:ok, _} = DhtServer.start_link([{:name, name} | opts])
+    {:ok, port} = DhtServer.port(name)
+    {name, port}
+  end
+
+  defp query(port, method, args, id \\ :binary.copy(<<"Q">>, 20)) do
+    {:ok, sock} = :gen_udp.open(0, [:binary, active: false])
+    txid = :crypto.strong_rand_bytes(2)
+
+    :ok =
+      :gen_udp.send(
+        sock,
+        {127, 0, 0, 1},
+        port,
+        Dht.encode_query(txid, method, Map.put(args, "id", id))
+      )
+
+    result =
+      case :gen_udp.recv(sock, 0, 2_000) do
+        {:ok, {_, _, packet}} -> Dht.decode_packet(packet)
+        {:error, reason} -> {:error, reason}
+      end
+
+    :gen_udp.close(sock)
+    {txid, result}
+  end
+
+  test "ping answers with the node id" do
+    {_name, port} = start_server()
+    {txid, resp} = query(port, "ping", %{})
+    assert {:response, ^txid, %{"id" => id}} = resp
+    assert byte_size(id) == 20
+  end
+
+  test "find_node answers with known nodes" do
+    {_name, port} = start_server()
+    seeker = :binary.copy(<<"S">>, 20)
+
+    # Become known: one ping registers the sender.
+    {_, {:response, _, _}} = query(port, "ping", %{}, seeker)
+
+    {txid, resp} =
+      query(port, "find_node", %{"target" => Dht.generate_id()}, :binary.copy(<<"F">>, 20))
+
+    assert {:response, ^txid, %{"nodes" => nodes}} = resp
+
+    assert {:node, ^seeker, {127, 0, 0, 1}, _} =
+             nodes |> Dht.decode_nodes() |> Enum.find(fn {:node, id, _, _} -> id == seeker end)
+  end
+
+  test "get_peers answers with nodes and announce_peer is refused" do
+    {_name, port} = start_server()
+
+    {txid, resp} = query(port, "get_peers", %{"info_hash" => :crypto.strong_rand_bytes(20)})
+    assert {:response, ^txid, %{"nodes" => _}} = resp
+
+    {txid2, resp2} = query(port, "announce_peer", %{"info_hash" => :crypto.strong_rand_bytes(20)})
+    assert {:error_reply, ^txid2, 201, _} = resp2
+  end
+
+  test "peers_for completes a lookup through scripted nodes" do
+    seed = %Peer{ip_tuple: {127, 0, 0, 1}, port: 9}
+    ih = :crypto.strong_rand_bytes(20)
+    node_b_id = :binary.copy(<<"B">>, 20)
+
+    {:ok, _, port_b} =
+      DhtNet.start_link(id: node_b_id, values: %{ih => [seed]})
+
+    node_a_id = :binary.copy(<<"A">>, 20)
+
+    {:ok, _, _port_a} =
+      DhtNet.start_link(
+        id: node_a_id,
+        nodes: [{:node, node_b_id, {127, 0, 0, 1}, port_b}]
+      )
+
+    {server, _} = start_server(bootstrap_nodes: [{{127, 0, 0, 1}, _port_a}])
+
+    task = DhtServer.peers_for(server, ih, lookup_timeout: 5_000)
+    assert {:ok, %{peers: peers}} = Task.await(task, 10_000)
+    assert seed in peers
+  end
+
+  test "peers_for reads empty when nobody answers" do
+    {server, _} = start_server(bootstrap_nodes: [{127, 0, 0, 1, 1}])
+    task = DhtServer.peers_for(server, :crypto.strong_rand_bytes(20), lookup_timeout: 1_000)
+    assert {:ok, %{peers: []}} = Task.await(task, 5_000)
+  end
+end
