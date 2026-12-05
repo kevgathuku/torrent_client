@@ -22,7 +22,8 @@ defmodule TorrentClient.DhtLookup do
   the nodes learned along the way (for the server table); empty on
   total failure, never a crash.
   """
-  @spec lookup(binary(), keyword()) :: {:ok, %{peers: [Peer.t()], nodes: [tuple()]}}
+  @spec lookup(binary(), keyword()) ::
+          {:ok, %{peers: [Peer.t()], nodes: [tuple()], failed: [tuple()]}}
   def lookup(info_hash, opts \\ []) when byte_size(info_hash) == 20 do
     node_id = Keyword.get(opts, :node_id, Dht.generate_id())
     timeout = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
@@ -44,10 +45,17 @@ defmodule TorrentClient.DhtLookup do
           max_rounds: max_rounds
         }
 
-        {peers, learned} = walk(ctx, cands, MapSet.new(), MapSet.new(), MapSet.new(), 0)
+        {peers, learned, failed} =
+          walk(ctx, cands, MapSet.new(), MapSet.new(), MapSet.new(), MapSet.new(), 0)
 
         :gen_udp.close(sock)
-        {:ok, %{peers: MapSet.to_list(peers), nodes: MapSet.to_list(learned)}}
+
+        {:ok,
+         %{
+           peers: MapSet.to_list(peers),
+           nodes: MapSet.to_list(learned),
+           failed: MapSet.to_list(failed)
+         }}
 
       {:error, _} ->
         {:ok, %{peers: [], nodes: []}}
@@ -60,25 +68,35 @@ defmodule TorrentClient.DhtLookup do
     Map.new(nodes, fn {:node, id, ip, port} -> {{ip, port}, id} end)
   end
 
-  defp walk(ctx, cands, queried, peers, learned, rounds) do
+  defp walk(ctx, cands, queried, peers, learned, failed, rounds) do
     cond do
       rounds >= ctx.max_rounds ->
-        {peers, learned}
+        {peers, learned, failed}
 
       System.monotonic_time(:millisecond) >= ctx.deadline ->
-        {peers, learned}
+        {peers, learned, failed}
 
       MapSet.size(peers) >= @target_peers ->
-        {peers, learned}
+        {peers, learned, failed}
 
       true ->
         case take_closest(cands, queried, ctx.ih, ctx.alpha) do
           [] ->
-            {peers, learned}
+            {peers, learned, failed}
 
           next ->
-            {cands, queried, peers, learned} = round(ctx, next, cands, queried, peers, learned)
-            walk(ctx, cands, queried, peers, learned, rounds + 1)
+            {cands, queried, peers, learned, round_failed} =
+              round(ctx, next, cands, queried, peers, learned)
+
+            walk(
+              ctx,
+              cands,
+              queried,
+              peers,
+              learned,
+              MapSet.union(failed, round_failed),
+              rounds + 1
+            )
         end
     end
   end
@@ -116,7 +134,7 @@ defmodule TorrentClient.DhtLookup do
 
     queried = Enum.reduce(endpoints, queried, &MapSet.put(&2, &1))
 
-    {cands, peers, learned} =
+    {cands, peers, learned, pending} =
       collect(
         ctx.sock,
         pending,
@@ -126,11 +144,11 @@ defmodule TorrentClient.DhtLookup do
         min(ctx.deadline, System.monotonic_time(:millisecond) + @round_recv_ms)
       )
 
-    {cands, queried, peers, learned}
+    {cands, queried, peers, learned, MapSet.new(Map.keys(pending))}
   end
 
   defp collect(_sock, pending, cands, peers, learned, _deadline) when map_size(pending) == 0 do
-    {cands, peers, learned}
+    {cands, peers, learned, pending}
   end
 
   defp collect(sock, pending, cands, peers, learned, deadline) do
@@ -144,7 +162,7 @@ defmodule TorrentClient.DhtLookup do
         collect(sock, pending, cands, peers, learned, deadline)
 
       {:error, _} ->
-        {cands, peers, learned}
+        {cands, peers, learned, pending}
     end
   end
 

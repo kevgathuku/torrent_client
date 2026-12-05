@@ -884,8 +884,8 @@ defmodule TorrentClient.Session do
       )
 
     case Task.await(task, state.dht_lookup_timeout + 5_000) do
-      {:ok, %{peers: peers, nodes: learned}} ->
-        GenServer.cast(state.dht, {:learn, learned})
+      {:ok, %{peers: peers, nodes: learned, failed: failed}} ->
+        GenServer.cast(state.dht, {:learn, learned, failed})
         Logger.debug("dht for #{entry.id}: #{length(peers)} peers")
         peers
 

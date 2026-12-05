@@ -35,7 +35,7 @@ defmodule TorrentClient.DhtServer do
   """
   @spec peers_for(GenServer.server(), binary(), keyword()) :: Task.t()
   def peers_for(server, info_hash, opts \\ []) when byte_size(info_hash) == 20 do
-    snapshot = GenServer.call(server, :snapshot)
+    snapshot = GenServer.call(server, {:snapshot, info_hash})
 
     Task.async(fn ->
       TorrentClient.DhtLookup.lookup(info_hash,
@@ -81,12 +81,12 @@ defmodule TorrentClient.DhtServer do
   end
 
   @impl true
-  def handle_call(:snapshot, _from, state) do
+  def handle_call({:snapshot, target}, _from, state) do
     {:reply,
      %{
        node_id: state.node_id,
        bootstrap_nodes: state.bootstrap_nodes,
-       table_nodes: DhtTable.closest(state.table, state.node_id, @closest_nodes)
+       table_nodes: DhtTable.closest(state.table, target, 32)
      }, state}
   end
 
@@ -95,10 +95,17 @@ defmodule TorrentClient.DhtServer do
   end
 
   @impl true
-  def handle_cast({:learn, nodes}, state) when is_list(nodes) do
+  def handle_cast({:learn, nodes, failed}, state)
+      when is_list(nodes) and is_list(failed) do
     table = Enum.reduce(nodes, state.table, &learn(&2, &1))
+    table = Enum.reduce(failed, table, fn {ip, port}, table -> drop_endpoint(table, ip, port) end)
     state = %{state | table: table, learned_since_save: state.learned_since_save + length(nodes)}
     {:noreply, maybe_save(state)}
+  end
+
+  @impl true
+  def handle_cast({:learn, nodes}, state) when is_list(nodes) do
+    handle_cast({:learn, nodes, []}, state)
   end
 
   # Persisted nodes make the next boot warm: without a cache every
@@ -216,6 +223,14 @@ defmodule TorrentClient.DhtServer do
   end
 
   defp parse_cached(_), do: []
+
+  defp drop_endpoint(table, ip, port) do
+    %{table | buckets: Enum.map(table.buckets, &drop_node(&1, ip, port))}
+  end
+
+  defp drop_node(%{nodes: nodes} = bucket, ip, port) do
+    %{bucket | nodes: Enum.reject(nodes, &match?({:node, _, ^ip, ^port}, &1))}
+  end
 
   defp learn(table, {:node, _id, _ip, _port} = node) do
     case DhtTable.insert(table, node) do
