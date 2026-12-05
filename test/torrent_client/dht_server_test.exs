@@ -100,6 +100,12 @@ defmodule TorrentClient.DhtServerTest do
     assert {:ok, %{peers: []}} = Task.await(task, 5_000)
   end
 
+  test "unanswered endpoints are reported for ejection" do
+    {server, _} = start_server(bootstrap_nodes: [{{127, 0, 0, 1}, 1}])
+    task = DhtServer.peers_for(server, :crypto.strong_rand_bytes(20), lookup_timeout: 1_000)
+    assert {:ok, %{peers: [], failed: [{{127, 0, 0, 1}, 1}]}} = Task.await(task, 5_000)
+  end
+
   test "learned nodes persist across restarts" do
     dir = Path.join(System.tmp_dir(), "dht_cache_#{:erlang.unique_integer([:positive])}")
     File.mkdir_p!(dir)

@@ -144,7 +144,7 @@ defmodule TorrentClient.DhtLookup do
         min(ctx.deadline, System.monotonic_time(:millisecond) + @round_recv_ms)
       )
 
-    {cands, queried, peers, learned, MapSet.new(Map.keys(pending))}
+    {cands, queried, peers, learned, MapSet.new(Map.values(pending))}
   end
 
   defp collect(_sock, pending, cands, peers, learned, _deadline) when map_size(pending) == 0 do
