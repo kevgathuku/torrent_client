@@ -108,21 +108,34 @@ defmodule TorrentClient.Announcer do
 
   defp udp_announce(state, url) do
     %{host: host, port: port} = URI.parse(url)
+    xid = :rand.uniform(0xFFFFFFFF)
+    axid = :rand.uniform(0xFFFFFFFF)
 
-    with xid <- :rand.uniform(0xFFFFFFFF),
-         {:ok, connect_req} <- UdpTracker.encode_connect(xid),
-         {:ok, %{data: connect_resp}} <-
-           state.udp.send_recv(host, port, connect_req, @udp_step_timeout),
-         {:ok, %{connection_id: conn}} <- UdpTracker.decode_connect(connect_resp, xid),
-         axid <- :rand.uniform(0xFFFFFFFF),
-         {:ok, announce_req} <- UdpTracker.encode_announce(announce_params(state, conn, axid)),
-         {:ok, %{family: family, data: announce_resp}} <-
-           state.udp.send_recv(host, port, announce_req, @udp_step_timeout),
+    with {:ok, connect_req} <- UdpTracker.encode_connect(xid),
+         {:ok, _connect, %{family: family, data: announce_resp}} <-
+           state.udp.exchange(
+             host,
+             port,
+             connect_req,
+             &announce_cont(state, &1, xid, axid),
+             @udp_step_timeout
+           ),
          {:ok, %{peers: raw_peers, interval: interval}} <-
            UdpTracker.decode_announce(announce_resp, axid, ip_version(family)),
          {:ok, peers} <- Peer.parse_compact(raw_peers, ip_version(family)) do
       Logger.debug("parsed peers: #{inspect(peers)}")
       {:ok, %{peers: Peer.filter_usable(peers), interval: interval}}
+    end
+  end
+
+  # Second leg of the same-socket exchange: the tracker's connection id
+  # only validates against the port it was issued to.
+  defp announce_cont(state, connect_resp, xid, axid) do
+    with {:ok, %{connection_id: conn}} <- UdpTracker.decode_connect(connect_resp, xid),
+         {:ok, req} <- UdpTracker.encode_announce(announce_params(state, conn, axid)) do
+      {:cont, req}
+    else
+      _ -> {:halt, :bad_connect}
     end
   end
 

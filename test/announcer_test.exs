@@ -52,17 +52,20 @@ defmodule TorrentClient.AnnouncerTest do
 
   defp stub_transport(test_pid, peers, family \\ :inet, interval \\ 0) do
     TorrentClient.UdpMock
-    |> stub(:send_recv, fn
-      _host, _port, <<0x41727101980::64-big, _action::32-big, xid::32-big>>, _timeout ->
-        {:ok, %{family: family, data: <<0::32-big, xid::32-big, 0x1234::64-big>>}}
+    |> stub(:exchange, fn
+      _host, _port, <<0x41727101980::64-big, _action::32-big, xid::32-big>>, cont, _timeout ->
+        connect_data = <<0::32-big, xid::32-big, 0x1234::64-big>>
 
-      _host, _port, <<_conn::64-big, _action::32-big, xid::32-big, _rest::binary>>, _timeout ->
+        {:cont, <<_conn::64-big, _action::32-big, axid::32-big, _rest::binary>>} =
+          cont.(connect_data)
+
         send(test_pid, :announced)
 
-        {:ok,
+        {:ok, %{family: family, data: connect_data},
          %{
            family: family,
-           data: <<1::32-big, xid::32-big, interval::32-big, 0::32-big, 1::32-big, peers::binary>>
+           data:
+             <<1::32-big, axid::32-big, interval::32-big, 0::32-big, 1::32-big, peers::binary>>
          }}
     end)
   end
@@ -233,18 +236,21 @@ defmodule TorrentClient.AnnouncerTest do
     %{bento: bento, info_hash: info_hash} = manjaro()
 
     TorrentClient.UdpMock
-    |> stub(:send_recv, fn
-      _host, _port, <<0x41727101980::64-big, _action::32-big, xid::32-big>>, _timeout ->
-        {:ok, %{family: :inet, data: <<0::32-big, xid::32-big, 0x1234::64-big>>}}
+    |> stub(:exchange, fn
+      _host, _port, <<0x41727101980::64-big, _action::32-big, xid::32-big>>, cont, _timeout ->
+        connect_data = <<0::32-big, xid::32-big, 0x1234::64-big>>
 
-      _host, _port, <<_conn::64-big, 1::32-big, xid::32-big, _rest::binary>> = req, _timeout ->
+        {:cont, <<_conn::64-big, 1::32-big, axid::32-big, _rest::binary>> = req} =
+          cont.(connect_data)
+
         send(test, {:announce_req, req})
 
-        {:ok,
+        {:ok, %{family: :inet, data: connect_data},
          %{
            family: :inet,
            data:
-             <<1::32-big, xid::32-big, 0::32-big, 0::32-big, 1::32-big, 127, 0, 0, 1, 0x1F, 0x90>>
+             <<1::32-big, axid::32-big, 0::32-big, 0::32-big, 1::32-big, 127, 0, 0, 1, 0x1F,
+               0x90>>
          }}
     end)
 
