@@ -37,13 +37,16 @@ defmodule TorrentClient.PeerSource do
   def select(download, peers, webseed) do
     outstanding = DownloadState.outstanding(download)
 
-    holders =
+    # Per piece only a count and the first preferred holder: pick
+    # consults the winner alone, so retaining every holder list
+    # would garbage a list per piece per selection.
+    tallies =
       for index <- outstanding, into: %{} do
-        {index, holders_for(peers, index, webseed)}
+        {index, tally(peers, index, webseed)}
       end
 
-    counts = Map.new(holders, fn {index, ps} -> {index, length(ps)} end)
-    pick(download, counts, holders, webseed, [])
+    counts = Map.new(tallies, fn {index, {count, _}} -> {index, count} end)
+    pick(download, counts, tallies, webseed, [])
   end
 
   # Rarest assignable index with a holder wins; holder-less indices are
@@ -54,11 +57,11 @@ defmodule TorrentClient.PeerSource do
 
     case DownloadState.assign(download, zeroed) do
       {:ok, index, download} ->
-        case Map.get(holders, index, []) do
-          [peer | _] ->
+        case Map.get(holders, index) do
+          {_, peer} when not is_nil(peer) ->
             {:peer, peer, index, download}
 
-          [] ->
+          _ ->
             pick(download, counts, holders, webseed, [index | excluded])
         end
 
@@ -94,13 +97,22 @@ defmodule TorrentClient.PeerSource do
   # Reported holders first, optimistic unknowns after; both keep caller
   # order. Demoted peers (failed without reporting while a webseed could
   # serve) read as unable.
-  defp holders_for(peers, index, webseed) do
-    {reported, optimistic} =
-      peers
-      |> Enum.filter(&can_serve?(&1, index, webseed))
-      |> Enum.split_with(&(&1.held != nil))
+  defp tally(peers, index, webseed) do
+    {count, reported, unknown} =
+      Enum.reduce(peers, {0, nil, nil}, fn peer, {count, first_reported, first_unknown} ->
+        if can_serve?(peer, index, webseed) do
+          case peer.held do
+            nil when is_nil(first_unknown) -> {count + 1, first_reported, peer.peer}
+            nil -> {count + 1, first_reported, first_unknown}
+            _ when is_nil(first_reported) -> {count + 1, peer.peer, first_unknown}
+            _ -> {count + 1, first_reported, first_unknown}
+          end
+        else
+          {count, first_reported, first_unknown}
+        end
+      end)
 
-    Enum.map(reported ++ optimistic, & &1.peer)
+    {count, if(is_nil(reported), do: unknown, else: reported)}
   end
 
   defp can_serve?(%{held: nil} = peer, index, webseed) do
