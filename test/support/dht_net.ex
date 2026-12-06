@@ -9,8 +9,10 @@ defmodule DhtNet do
 
   @doc """
   Start the responder. Opts: `:id` (20 bytes), `:values`
-  (`%{info_hash => [%Peer{}]}`), `:nodes` (for find_node and unknown
-  get_peers), `:counter` (Agent counting queries, optional).
+  (`%{info_hash => [%Peer{}]}`), `:raw_values` (`%{info_hash => list}`
+  sent verbatim — hostile shapes the codec must survive), `:nodes`
+  (for find_node and unknown get_peers), `:counter` (Agent counting
+  queries, optional).
   Returns `{:ok, pid, port}`.
   """
   def start_link(opts \\ []) do
@@ -21,6 +23,7 @@ defmodule DhtNet do
       sock: sock,
       id: Keyword.get(opts, :id, :binary.copy(<<"N">>, 20)),
       values: Keyword.get(opts, :values, %{}),
+      raw_values: Keyword.get(opts, :raw_values, %{}),
       nodes: Keyword.get(opts, :nodes, []),
       counter: Keyword.get(opts, :counter, nil)
     }
@@ -63,20 +66,30 @@ defmodule DhtNet do
   end
 
   defp answer(state, ip, port, txid, "get_peers", %{"info_hash" => ih}) do
-    case Map.fetch(state.values, ih) do
-      {:ok, peers} ->
+    case Map.fetch(state.raw_values, ih) do
+      {:ok, raw} ->
         reply(state, ip, port, txid, %{
           "id" => state.id,
           "token" => "tok",
-          "values" => Enum.map(peers, &Dht.encode_peers([&1]))
+          "values" => raw
         })
 
       :error ->
-        reply(state, ip, port, txid, %{
-          "id" => state.id,
-          "nodes" => Dht.encode_nodes(state.nodes),
-          "token" => "tok"
-        })
+        case Map.fetch(state.values, ih) do
+          {:ok, peers} ->
+            reply(state, ip, port, txid, %{
+              "id" => state.id,
+              "token" => "tok",
+              "values" => Enum.map(peers, &Dht.encode_peers([&1]))
+            })
+
+          :error ->
+            reply(state, ip, port, txid, %{
+              "id" => state.id,
+              "nodes" => Dht.encode_nodes(state.nodes),
+              "token" => "tok"
+            })
+        end
     end
   end
 

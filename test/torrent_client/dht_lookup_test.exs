@@ -5,9 +5,24 @@ defmodule TorrentClient.DhtLookupTest do
   """
   use ExUnit.Case, async: true
 
-  alias TorrentClient.DhtLookup
+  alias TorrentClient.{Dht, DhtLookup}
+  alias DhtNet
 
   @moduletag :capture_log
+
+  test "non-binary values entries are dropped without crashing" do
+    ih = :crypto.strong_rand_bytes(20)
+    good = %Peer{ip_tuple: {127, 0, 0, 1}, port: 6881}
+    {:ok, _pid, port} = DhtNet.start_link(raw_values: %{ih => [300, Dht.encode_peers([good])]})
+
+    assert {:ok, %{peers: [^good]}} =
+             DhtLookup.lookup(ih,
+               node_id: :crypto.strong_rand_bytes(20),
+               bootstrap: [{{127, 0, 0, 1}, port}],
+               table: [],
+               timeout_ms: 2_000
+             )
+  end
 
   test "a flooding peer cannot wedge the lookup past its deadline" do
     {:ok, sock} = :gen_udp.open(0, [:binary, active: false])
