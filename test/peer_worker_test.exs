@@ -2427,6 +2427,90 @@ defmodule PeerWorkerTest do
     keepalive_loop(sock)
   end
 
+  describe "metadata serving (BEP-9)" do
+    test "a worker holding metadata serves requested pieces", ctx do
+      metadata = :crypto.strong_rand_bytes(100)
+      info_hash = :crypto.strong_rand_bytes(20)
+      parent = self()
+      {listen, port} = listen!()
+
+      spawn(fn ->
+        {:ok, sock} = :gen_tcp.accept(listen, 5_000)
+        {:ok, bytes} = :gen_tcp.recv(sock, 68, 5_000)
+        {:ok, %Handshake{info_hash: ^info_hash}} = Handshake.deserialize(bytes)
+        :ok = :gen_tcp.send(sock, Handshake.init(info_hash, @fake_id) |> Handshake.serialize())
+        send_message(sock, %Bitfield{bits: <<0b10000000>>})
+
+        {:ok, req_payload} =
+          TorrentClient.Extension.encode_handshake(%{"ut_metadata" => 3})
+
+        send_message(sock, %PeerMessage.Extended{ext_id: 0, payload: req_payload})
+        {:ok, %Interested{}, <<>>} = recv_frame(sock)
+        {:ok, %Unchoke{}, <<>>} = recv_frame(sock)
+        # Our ext handshake advertises ut_metadata now that we hold it.
+        {:ok, %PeerMessage.Extended{ext_id: 0, payload: ours}, <<>>} = recv_frame(sock)
+        {:ok, %{"m" => %{"ut_metadata" => 1}}} = Bento.decode(ours)
+        send_message(sock, %Unchoke{})
+        serve_piece(sock, ctx.data)
+        serve_piece(sock, ctx.data)
+        # Piece done, worker idle: request the only metadata piece on
+        # the peer's id (3); the worker answers on our id (1).
+        send_message(
+          sock,
+          %PeerMessage.Extended{ext_id: 3, payload: TorrentClient.Metadata.request(0)}
+        )
+
+        {:ok, %PeerMessage.Extended{ext_id: 1, payload: data}, <<>>} = recv_frame(sock)
+        {:data, 0, total, ^metadata} = TorrentClient.Metadata.parse(data)
+        assert total == byte_size(metadata)
+        # Parked in the final recv: safe for the test to stop us now.
+        send(parent, :meta_done)
+        {:error, :closed} = :gen_tcp.recv(sock, 4, 5_000)
+        send(parent, :seed_done)
+      end)
+
+      Process.flag(:trap_exit, true)
+
+      {:ok, pid} =
+        PeerWorker.start_link(worker_opts(ctx, info_hash, port, metadata: metadata))
+
+      assert_receive :meta_done, 5_000
+      GenServer.stop(pid, :normal)
+      assert_receive {:EXIT, ^pid, :normal}, 5_000
+      assert_receive :seed_done, 5_000
+      assert {:ok, ctx.data} == Disk.read_piece(ctx.base, ctx.info, 0)
+    end
+
+    test "a worker without metadata ignores metadata requests", ctx do
+      info_hash = :crypto.strong_rand_bytes(20)
+      parent = self()
+      {listen, port} = listen!()
+
+      spawn(fn ->
+        sock = listen |> accept_handshake(info_hash) |> greet(info_hash, %{"ut_metadata" => 3})
+        send_message(sock, %Unchoke{})
+        # Unadvertised and unheld: dropped, the piece flow continues.
+        send_message(
+          sock,
+          %PeerMessage.Extended{ext_id: 3, payload: TorrentClient.Metadata.request(0)}
+        )
+
+        serve_piece(sock, ctx.data)
+        serve_piece(sock, ctx.data)
+        {:error, :closed} = :gen_tcp.recv(sock, 4, 5_000)
+        send(parent, :seed_done)
+      end)
+
+      Process.flag(:trap_exit, true)
+      {:ok, pid} = PeerWorker.start_link(worker_opts(ctx, info_hash, port))
+
+      GenServer.stop(pid, :normal)
+      assert_receive {:EXIT, ^pid, :normal}, 5_000
+      assert_receive :seed_done, 5_000
+      assert {:ok, ctx.data} == Disk.read_piece(ctx.base, ctx.info, 0)
+    end
+  end
+
   describe "fast extension (BEP-6)" do
     test "have-all replaces the bitfield and the piece completes", ctx do
       info_hash = :crypto.strong_rand_bytes(20)

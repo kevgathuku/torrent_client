@@ -50,12 +50,15 @@ defmodule TorrentClient.PeerWorker do
     Unchoke
   }
 
-  alias TorrentClient.{Extension, MSE, PeerPipeline, Transport}
+  alias TorrentClient.{Extension, Metadata, MSE, PeerPipeline, Transport}
 
   @block_size 16_384
   @handshake_size 68
-  # BEP-10 reserves extended-message id 0 for the handshake.
+  # BEP-10 reserves extended-message id 0 for the handshake. Our
+  # ut_metadata id is ours to choose (ids are per-sender); it is only
+  # advertised while we hold metadata to serve.
   @ext_handshake_id Extension.handshake_id()
+  @our_ut_metadata_id 1
 
   # BEP-6 adds five messages; the serve/idle loops stay oblivious
   # behind one guard each.
@@ -191,14 +194,17 @@ defmodule TorrentClient.PeerWorker do
       # Ours is empty until an extension lands; the bus itself is
       # always on once the peer sets the handshake bit.
       ext_map: %{},
-      our_extensions: %{},
+      our_extensions: our_extensions(opts),
+      # Full metadata bytes when the session holds them (from the
+      # .torrent or a fetch); advertised and served, never partial.
+      metadata: Keyword.get(opts, :metadata),
       # BEP-6: negotiated by the handshake bit; gates the fast
       # messages below. The allowed set is the peer's offer to serve
       # these pieces even while choking us (fast-start).
       fast: false,
       allowed: MapSet.new(),
-      # ffa.8/8kw: extract ext handling into a PeerExtensions router
-      # once a second ext-id behavior lands (today only id 0 exists).
+      # Extension routing lives in serve_ext/idle_ext; extract a
+      # PeerExtensions router once a third ext-id behavior lands.
       blocks: [],
       inflight: [],
       received: %{}
@@ -365,7 +371,7 @@ defmodule TorrentClient.PeerWorker do
   defp idle_dispatch(state, %Piece{}), do: consume_idle(state)
   defp idle_dispatch(state, %Request{}), do: consume_idle(state)
   defp idle_dispatch(state, %Cancel{}), do: consume_idle(state)
-  defp idle_dispatch(state, %Extended{} = message), do: consume_idle(track_ext(state, message))
+  defp idle_dispatch(state, %Extended{} = message), do: idle_ext(state, message)
   defp idle_dispatch(state, message) when is_fast_message(message), do: idle_fast(state, message)
 
   defp idle_dispatch(state, message) do
@@ -841,7 +847,7 @@ defmodule TorrentClient.PeerWorker do
   # peer's map, any other extension id is ignored, and neither disturbs
   # the piece in flight. Unknown ids must not reach PeerState, which
   # fails closed on structs outside BEP-3.
-  defp dispatch(state, %Extended{} = message), do: serve(track_ext(state, message))
+  defp dispatch(state, %Extended{} = message), do: serve_ext(state, message)
   defp dispatch(state, message) when is_fast_message(message), do: serve_fast(state, message)
   defp dispatch(state, message), do: handle_posture(track(state, message), message)
 
@@ -854,7 +860,99 @@ defmodule TorrentClient.PeerWorker do
     %{state | ext_map: merge_ext(state.ext_map, peer_map)}
   end
 
-  defp track_ext(state, %Extended{}), do: state
+  # Extension traffic routes by id: the handshake merges, our
+  # metadata id serves, anything else is ignored (ffa.7 contract).
+  defp serve_ext(state, %Extended{ext_id: id, payload: payload} = message) do
+    cond do
+      id == @ext_handshake_id -> serve(track_ext(state, message))
+      id == metadata_id(state) -> serve_metadata(state, payload)
+      true -> serve(state)
+    end
+  end
+
+  defp idle_ext(state, %Extended{ext_id: id, payload: payload} = message) do
+    cond do
+      id == @ext_handshake_id -> consume_idle(track_ext(state, message))
+      id == metadata_id(state) -> idle_metadata(state, payload)
+      true -> consume_idle(state)
+    end
+  end
+
+  defp metadata_id(state), do: Map.get(state.ext_map, "ut_metadata")
+
+  defp our_extensions(opts) do
+    if is_binary(Keyword.get(opts, :metadata)) do
+      %{"ut_metadata" => @our_ut_metadata_id}
+    else
+      %{}
+    end
+  end
+
+  # Serve what we hold, whole: a request names a grid piece of the
+  # full bytes. Anything else (or nothing held) is dropped, never
+  # fatal — the requester moves on to another peer.
+  defp serve_metadata(%{metadata: metadata} = state, payload) when is_binary(metadata) do
+    case Metadata.parse(payload) do
+      {:request, piece} -> serve_metadata_piece(state, piece)
+      _other -> serve(state)
+    end
+  end
+
+  defp serve_metadata(state, _payload), do: serve(state)
+
+  defp idle_metadata(%{metadata: metadata} = state, payload) when is_binary(metadata) do
+    case Metadata.parse(payload) do
+      {:request, piece} -> idle_metadata_piece(state, piece)
+      _other -> consume_idle(state)
+    end
+  end
+
+  defp idle_metadata(state, _payload), do: consume_idle(state)
+
+  defp serve_metadata_piece(state, piece) do
+    case metadata_slice(state.metadata, piece) do
+      {:ok, bytes} ->
+        send_message(state, %Extended{
+          ext_id: @our_ut_metadata_id,
+          payload: Metadata.data(piece, byte_size(state.metadata), bytes)
+        })
+
+      {:error, _} ->
+        {:ok, state}
+    end
+    |> case do
+      {:ok, state} -> serve(state)
+      {:error, reason} -> {:stop, reason, state}
+    end
+  end
+
+  defp idle_metadata_piece(state, piece) do
+    case metadata_slice(state.metadata, piece) do
+      {:ok, bytes} ->
+        send_message(state, %Extended{
+          ext_id: @our_ut_metadata_id,
+          payload: Metadata.data(piece, byte_size(state.metadata), bytes)
+        })
+
+      {:error, _} ->
+        {:ok, state}
+    end
+    |> case do
+      {:ok, state} -> consume_idle(state)
+      {:error, reason} -> {:stop, reason, state}
+    end
+  end
+
+  defp metadata_slice(metadata, piece) do
+    first = piece * Metadata.piece_size()
+    total = byte_size(metadata)
+
+    if first < total do
+      {:ok, binary_part(metadata, first, min(Metadata.piece_size(), total - first))}
+    else
+      {:error, :past_end}
+    end
+  end
 
   # BEP-6 posture arrives compressed and expands to the BEP-3
   # message it means, so the whole existing path (track, posture,
