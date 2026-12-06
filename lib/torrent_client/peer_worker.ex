@@ -883,12 +883,13 @@ defmodule TorrentClient.PeerWorker do
     %{state | ext_map: merge_ext(state.ext_map, peer_map)}
   end
 
-  # Extension traffic routes by id: the handshake merges, our
-  # metadata id serves, anything else is ignored (ffa.7 contract).
+  # Extension traffic routes by id. ids are per-sender namespaces:
+  # incoming requests ride the id WE advertised, replies go out on
+  # the peer's. Anything else is ignored (ffa.7 contract).
   defp serve_ext(state, %Extended{ext_id: id, payload: payload} = message) do
     cond do
       id == @ext_handshake_id -> serve(track_ext(state, message))
-      id == metadata_id(state) -> serve_metadata(state, payload)
+      id == @our_ut_metadata_id -> serve_metadata(state, payload)
       true -> serve(state)
     end
   end
@@ -896,7 +897,7 @@ defmodule TorrentClient.PeerWorker do
   defp idle_ext(state, %Extended{ext_id: id, payload: payload} = message) do
     cond do
       id == @ext_handshake_id -> consume_idle(track_ext(state, message))
-      id == metadata_id(state) -> idle_metadata(state, payload)
+      id == @our_ut_metadata_id -> idle_metadata(state, payload)
       true -> consume_idle(state)
     end
   end
@@ -933,36 +934,31 @@ defmodule TorrentClient.PeerWorker do
   defp idle_metadata(state, _payload), do: consume_idle(state)
 
   defp serve_metadata_piece(state, piece) do
-    case metadata_slice(state.metadata, piece) do
-      {:ok, bytes} ->
-        send_message(state, %Extended{
-          ext_id: @our_ut_metadata_id,
-          payload: Metadata.data(piece, byte_size(state.metadata), bytes)
-        })
-
-      {:error, _} ->
-        {:ok, state}
-    end
-    |> case do
+    case metadata_reply(state, piece) do
       {:ok, state} -> serve(state)
       {:error, reason} -> {:stop, reason, state}
     end
   end
 
   defp idle_metadata_piece(state, piece) do
-    case metadata_slice(state.metadata, piece) do
-      {:ok, bytes} ->
-        send_message(state, %Extended{
-          ext_id: @our_ut_metadata_id,
-          payload: Metadata.data(piece, byte_size(state.metadata), bytes)
-        })
-
-      {:error, _} ->
-        {:ok, state}
-    end
-    |> case do
+    case metadata_reply(state, piece) do
       {:ok, state} -> consume_idle(state)
       {:error, reason} -> {:stop, reason, state}
+    end
+  end
+
+  # Replies ride the peer's advertised id; without one there is no
+  # address to answer on, so the request is dropped.
+  defp metadata_reply(state, piece) do
+    with id when is_integer(id) <- metadata_id(state),
+         {:ok, bytes} <- metadata_slice(state.metadata, piece) do
+      send_message(state, %Extended{
+        ext_id: id,
+        payload: Metadata.data(piece, byte_size(state.metadata), bytes)
+      })
+    else
+      nil -> {:ok, state}
+      {:error, _} -> {:ok, state}
     end
   end
 

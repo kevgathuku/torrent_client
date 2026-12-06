@@ -2497,14 +2497,15 @@ defmodule PeerWorkerTest do
         send_message(sock, %Unchoke{})
         serve_piece(sock, ctx.data)
         serve_piece(sock, ctx.data)
-        # Piece done, worker idle: request the only metadata piece on
-        # the peer's id (3); the worker answers on our id (1).
+        # Piece done, worker idle: requests ride our advertised id
+        # (1); answers come back on the peer's (3). Distinct
+        # namespaces, per BEP-10.
         send_message(
           sock,
-          %PeerMessage.Extended{ext_id: 3, payload: TorrentClient.Metadata.request(0)}
+          %PeerMessage.Extended{ext_id: 1, payload: TorrentClient.Metadata.request(0)}
         )
 
-        {:ok, %PeerMessage.Extended{ext_id: 1, payload: data}, <<>>} = recv_frame(sock)
+        {:ok, %PeerMessage.Extended{ext_id: 3, payload: data}, <<>>} = recv_frame(sock)
         {:data, 0, total, ^metadata} = TorrentClient.Metadata.parse(data)
         assert total == byte_size(metadata)
         # Parked in the final recv: safe for the test to stop us now.

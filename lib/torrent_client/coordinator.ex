@@ -134,6 +134,7 @@ defmodule TorrentClient.Coordinator do
     now = clock(opts).monotonic_ms()
     info = Keyword.fetch!(opts, :info)
     info_hash = Keyword.fetch!(opts, :info_hash)
+    metadata = Keyword.get(opts, :metadata)
     base_dir = Keyword.fetch!(opts, :base_dir)
     disk = Keyword.get(opts, :disk, TorrentClient.Disk)
     transport = Keyword.get(opts, :transport, :tcp)
@@ -181,6 +182,7 @@ defmodule TorrentClient.Coordinator do
       disk: disk,
       sock: Keyword.get(opts, :sock, default_sock),
       encryption: Keyword.get(opts, :encryption, :plaintext),
+      metadata: metadata,
       sup: Keyword.fetch!(opts, :peer_sup),
       refill_peers: Keyword.get(opts, :refill_peers, nil),
       refilled: false,
@@ -651,6 +653,7 @@ defmodule TorrentClient.Coordinator do
       clock: state.clock,
       recv_timeout: state.recv_timeout,
       piece_timeout: state.piece_timeout,
+      metadata: state.metadata,
       progress_gap_ms: progress_gap_ms(state),
       idle_timeout: state.idle_timeout,
       max_inflight: state.max_inflight,

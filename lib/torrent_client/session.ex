@@ -227,11 +227,12 @@ defmodule TorrentClient.Session do
   def handle_call({:add_magnet, uri, opts}, _from, state) do
     case start_magnet(state, uri, opts) do
       {:ok, id, state} ->
-        Logger.info("added magnet #{id} #{uri}")
+        # No URI: magnets routinely carry tracker passkeys.
+        Logger.info("added magnet #{id}")
         {:reply, {:ok, id}, state}
 
       {:error, _} = err ->
-        Logger.error("add magnet failed #{uri}: #{inspect(err)}")
+        Logger.error("add magnet failed: #{inspect(err)}")
         {:reply, err, state}
     end
   end
@@ -396,11 +397,26 @@ defmodule TorrentClient.Session do
     end)
   end
 
-  # A fetch worker died: drop it; when none remain the swarm has no
-  # metadata for us and the entry exhausts (resume retries by hand).
+  # A fetch worker died: refill its slot from the queue so every
+  # discovered peer is tried. Only when the queue and the in-flight
+  # set are both empty does the magnet exhaust (resume retries).
   defp handle_fetch_down(state, raw, entry, mon) do
     fetch = Map.delete(entry.fetch, mon)
     entry = %{entry | fetch: fetch}
+
+    {fetch, queue} =
+      case entry.fetch_queue do
+        [] ->
+          {fetch, []}
+
+        [peer | rest] ->
+          case start_fetch_worker(state, entry, peer) do
+            {:ok, mon, pid, _} -> {Map.put(fetch, mon, pid), rest}
+            {:error, _} -> {fetch, rest}
+          end
+      end
+
+    entry = %{entry | fetch: fetch, fetch_queue: queue}
 
     if map_size(fetch) == 0 do
       Logger.warning("Magnet #{entry.id} metadata fetch failed on all peers; exhausted")
@@ -423,11 +439,16 @@ defmodule TorrentClient.Session do
 
     with {:ok, decoded} <- Bento.decode(bytes),
          true <- is_map(decoded),
-         true <- Torrent.info_hash(decoded) == entry.id do
-      torrent_bytes =
-        Bento.encode!(%{"announce" => List.first(entry.trackers, ""), "info" => decoded})
-
-      :ok = state.disk.write(entry.path, torrent_bytes)
+         true <- Torrent.info_hash(decoded) == entry.id,
+         trackers = entry.trackers,
+         torrent_bytes =
+           Bento.encode!(%{
+             "announce" => List.first(trackers, ""),
+             "announce-list" => Enum.map(trackers, &[&1]),
+             "info" => decoded
+           }),
+         :ok <- state.disk.mkdir_p(Path.dirname(entry.path)),
+         :ok <- state.disk.write(entry.path, torrent_bytes) do
       state = %{state | torrents: Map.delete(state.torrents, raw)}
       entry = Map.delete(entry, :fetch)
 
@@ -447,7 +468,10 @@ defmodule TorrentClient.Session do
       end
     else
       _ ->
-        Logger.warning("Magnet #{entry.id} fetched bytes failed verification; exhausted")
+        # Verification and disk writes land here alike: a dead disk
+        # must not take the session (and its unrelated torrents) down
+        # with a match error. The entry stays for a manual resume.
+        Logger.warning("Magnet #{entry.id} handoff failed; exhausted")
 
         {:noreply,
          %{
@@ -706,6 +730,9 @@ defmodule TorrentClient.Session do
         base_dir: base_dir,
         info: bento.info,
         bento: bento,
+        # Canonical re-encode of the validated info map: the exact
+        # bytes workers serve to metadata requesters.
+        metadata: Bento.encode!(raw_info),
         peers: static_peers,
         webseed_urls: Torrent.url_list(bytes),
         announce_timeout: Keyword.get(opts, :announce_timeout, state.announce_timeout),
@@ -745,7 +772,12 @@ defmodule TorrentClient.Session do
          :ok <- check_new(state, magnet.info_hash),
          :ok <- check_sup(state),
          {:ok, key} <- validate_key(Keyword.get(opts, :key, :rand.uniform(0xFFFFFFFF))) do
-      base_dir = Keyword.get(opts, :base_dir, magnet.name || Base.encode16(magnet.info_hash))
+      # A crafted dn can escape the download directory (../, absolute
+      # paths); only a plain single segment is usable as a default.
+      # Explicit --dir is the user's own choice and stays untouched.
+      base_dir =
+        Keyword.get(opts, :base_dir, safe_dirname(magnet.name)) || Base.encode16(magnet.info_hash)
+
       # Uppercase like the file flow: start_torrent recomputes this id
       # at handoff, and it must be stable across the transition.
       hex = Base.encode16(magnet.info_hash)
@@ -766,6 +798,7 @@ defmodule TorrentClient.Session do
         restarts: 0,
         status: :fetching_metadata,
         fetch: %{},
+        fetch_queue: [],
         verified: 0,
         total: nil,
         retries_left: length(state.announce_retry_backoffs),
@@ -788,6 +821,19 @@ defmodule TorrentClient.Session do
 
   # DHT-only: tracker announce needs the total length, unknown until
   # the metadata lands. Static peers skip this entirely.
+  defp safe_dirname(nil), do: nil
+  defp safe_dirname(""), do: nil
+  defp safe_dirname("."), do: nil
+  defp safe_dirname(".."), do: nil
+
+  defp safe_dirname(name) when is_binary(name) do
+    if String.contains?(name, "/") or Path.basename(name) != name do
+      nil
+    else
+      name
+    end
+  end
+
   defp start_metadata_announce(state, entry) do
     ref = make_ref()
     server = self()
@@ -806,24 +852,19 @@ defmodule TorrentClient.Session do
   @fetch_workers 3
 
   defp launch_fetch_workers(state, entry, peers) do
-    fetch =
-      peers
-      |> Enum.take(@fetch_workers)
-      |> Enum.map(fn peer ->
-        {:ok, pid} =
-          MetadataWorker.start_link(
-            peer: peer,
-            info_hash: entry.raw,
-            recv_timeout: Keyword.get(state.coord_opts, :recv_timeout, 5_000),
-            report_to: self()
-          )
+    {now, queued} = Enum.split(peers, @fetch_workers)
 
-        Process.unlink(pid)
-        {Process.monitor(pid), pid}
+    entry = %{entry | peers: peers, fetch_queue: queued, status: :fetching_metadata}
+
+    {fetch, _entry} =
+      Enum.reduce(now, {%{}, entry}, fn peer, {fetch, entry} ->
+        case start_fetch_worker(state, entry, peer) do
+          {:ok, mon, pid, entry} -> {Map.put(fetch, mon, pid), entry}
+          {:error, entry} -> {fetch, entry}
+        end
       end)
-      |> Map.new()
 
-    entry = %{entry | peers: peers, fetch: fetch, status: :fetching_metadata}
+    entry = %{entry | fetch: fetch}
 
     if map_size(fetch) == 0 do
       {:ok, entry.id,
@@ -833,12 +874,38 @@ defmodule TorrentClient.Session do
     end
   end
 
+  # Supervised temporary children, never linked: a worker that dies
+  # between a direct start_link and our unlink would take the session
+  # down with it. Cancellation stays explicit via monitors.
+  defp start_fetch_worker(state, entry, peer) do
+    opts = [
+      peer: peer,
+      info_hash: entry.raw,
+      recv_timeout: Keyword.get(state.coord_opts, :recv_timeout, 5_000),
+      report_to: self()
+    ]
+
+    case DynamicSupervisor.start_child(state.supervisor, {MetadataWorker, opts}) do
+      {:ok, pid} -> {:ok, Process.monitor(pid), pid, entry}
+      {:error, _} -> {:error, entry}
+    end
+  end
+
   defp kill_fetch(entry) do
     for {mon, pid} <- Map.get(entry, :fetch, %{}) do
       Process.demonitor(mon, [:flush])
       Process.exit(pid, :kill)
     end
 
+    :ok
+  end
+
+  # Supervised fetch workers outlive the session that spawned them;
+  # take them down with it so a restarted session never inherits
+  # another generation's fetchers.
+  @impl true
+  def terminate(_reason, state) do
+    Enum.each(state.torrents, fn {_raw, entry} -> kill_fetch(entry) end)
     :ok
   end
 
@@ -883,14 +950,17 @@ defmodule TorrentClient.Session do
             )
 
           :metadata ->
-            finish_metadata_announce(state, raw, peers)
+            finish_metadata_announce(state, raw, ref, peers)
         end
     end
   end
 
-  defp finish_metadata_announce(state, raw, peers) do
+  # The ref pins the round: a lookup that outlives a pause/resume
+  # cycle lands stale and must not start workers or exhaust the new
+  # generation (mirrors finish_landed).
+  defp finish_metadata_announce(state, raw, ref, peers) do
     case Map.fetch(state.torrents, raw) do
-      {:ok, %{status: :fetching_metadata} = entry} ->
+      {:ok, %{status: :fetching_metadata, announce_ref: ^ref} = entry} ->
         entry = %{entry | peers: peers}
 
         if peers == [] do
@@ -975,6 +1045,7 @@ defmodule TorrentClient.Session do
           verified: torrent.verified,
           report_to: self(),
           webseed_urls: entry.webseed_urls,
+          metadata: entry.metadata,
           refill_peers: refill_fun(state, entry)
         ]
 
@@ -1248,11 +1319,12 @@ defmodule TorrentClient.Session do
     {:ok, entry.id, state}
   end
 
-  # A paused fetch never wrote its .torrent (handed-off entries carry
-  # no magnet_uri): re-enter the fetch instead of the file flow.
-  defp resume_entry(state, _raw, %{status: :paused, magnet_uri: uri} = entry)
-       when is_binary(uri) do
-    entry = %{entry | status: :fetching_metadata}
+  # A paused or exhausted fetch never wrote its .torrent (handed-off
+  # entries carry no magnet_uri and always have a total): re-enter
+  # the fetch instead of the file flow.
+  defp resume_entry(state, _raw, %{status: status, magnet_uri: uri, total: nil} = entry)
+       when status in [:paused, :exhausted] and is_binary(uri) do
+    entry = %{entry | status: :fetching_metadata, fetch: %{}, fetch_queue: []}
 
     {:ok, id, state} =
       start_metadata_fetch(%{state | torrents: Map.put(state.torrents, entry.raw, entry)}, entry)

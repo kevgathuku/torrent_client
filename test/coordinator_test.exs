@@ -140,6 +140,21 @@ defmodule CoordinatorTest do
     end
   end
 
+  defp serve_until_data(sock, data, metadata) do
+    case recv_frame(sock) do
+      {:ok, %Request{} = request, <<>>} ->
+        serve_request(sock, data, request)
+        serve_until_data(sock, data, metadata)
+
+      {:ok, %AllowedFast{}, <<>>} ->
+        serve_until_data(sock, data, metadata)
+
+      {:ok, %Extended{ext_id: 3, payload: payload}, <<>>} ->
+        {:data, 0, total, ^metadata} = TorrentClient.Metadata.parse(payload)
+        assert total == byte_size(metadata)
+    end
+  end
+
   defp serve_request(sock, data, %Request{index: index, begin: begin, length: length}) do
     send_message(sock, %Piece{
       index: index,
@@ -304,6 +319,43 @@ defmodule CoordinatorTest do
 
     assert {:ok, Enum.at(ctx.data, 0)} == Disk.read_piece(ctx.base, ctx.info, 0)
     assert {:ok, Enum.at(ctx.data, 1)} == Disk.read_piece(ctx.base, ctx.info, 1)
+  end
+
+  test "workers on the normal path serve the held info dictionary", ctx do
+    metadata = :crypto.strong_rand_bytes(100)
+    parent = self()
+    {listen, port} = listen!()
+
+    spawn(fn ->
+      {:ok, sock} = :gen_tcp.accept(listen, 5_000)
+      seed_greet(sock, ctx.info_hash, full_bits(2))
+      # The worker advertises ut_metadata=1 with the normal download.
+      {:ok, %Extended{ext_id: 0, payload: ours}, <<>>} = recv_frame(sock)
+      {:ok, %{"m" => %{"ut_metadata" => 1}}} = Bento.decode(ours)
+      {:ok, payload} = TorrentClient.Extension.encode_handshake(%{"ut_metadata" => 3})
+      send_message(sock, %Extended{ext_id: 0, payload: payload})
+
+      send_message(sock, %PeerMessage.Extended{
+        ext_id: 1,
+        payload: TorrentClient.Metadata.request(0)
+      })
+
+      # Piece requests come first; answer them until our data lands.
+      serve_until_data(sock, ctx.data, metadata)
+      serve_all(sock, ctx.data)
+      send(parent, :seed_done)
+    end)
+
+    start_sup_unlinked(
+      coord_opts(ctx, peers: [%Peer{ip_tuple: {127, 0, 0, 1}, port: port}], metadata: metadata)
+    )
+
+    pid = coord_pid(ctx.info_hash)
+    ref = Process.monitor(pid)
+
+    assert_receive {:torrent_complete, _}, 15_000
+    assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 15_000
+    assert_receive :seed_done, 5_000
   end
 
   # -- terminal and defensive edges ----------------------------------------

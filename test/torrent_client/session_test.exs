@@ -26,6 +26,7 @@ defmodule TorrentClient.SessionTest do
       craft_private: 4,
       seed_for: 2,
       seed_magnet: 3,
+      seed_magnet_reject: 1,
       blackhole: 0,
       await_status: 3,
       await_status: 4
@@ -1531,6 +1532,20 @@ defmodule TorrentClient.SessionTest do
     end
   end
 
+  test "added torrents carry their canonical info bytes for metadata serving", %{
+    session: session,
+    tmp: tmp
+  } do
+    {path, raw_info, _data} = craft(tmp, "meta", 1)
+    base = Path.join(tmp, "meta")
+
+    assert {:ok, id} = Session.add_torrent(path, [base_dir: base, peers: [blackhole()]], session)
+    raw = Base.decode16!(id)
+    expected = Bento.encode!(raw_info)
+
+    assert %{metadata: ^expected} = :sys.get_state(session).torrents[raw]
+  end
+
   describe "magnet links (BEP-9)" do
     test "a magnet resolves to metadata and downloads", %{session: session, tmp: tmp} do
       data = for _ <- 1..2, do: :crypto.strong_rand_bytes(16_384)
@@ -1546,11 +1561,141 @@ defmodule TorrentClient.SessionTest do
       metadata = Bento.encode!(info)
       info_hash = :crypto.hash(:sha, metadata)
       hex = Base.encode16(info_hash)
-      uri = "magnet:?xt=urn:btih:#{hex}&dn=mag"
+
+      uri =
+        "magnet:?xt=urn:btih:#{hex}&dn=mag&tr=https://t.example/announce&tr=https://u.example/announce"
 
       port = seed_magnet(info_hash, metadata, data)
 
       base = Path.join(tmp, "mag")
+
+      log =
+        capture_log(fn ->
+          assert {:ok, ^hex} =
+                   Session.add_magnet(
+                     uri,
+                     [base_dir: base, peers: [%Peer{ip_tuple: {127, 0, 0, 1}, port: port}]],
+                     session
+                   )
+        end)
+
+      # Tracker URLs can carry passkeys: never log the raw URI.
+      refute log =~ "t.example"
+      assert log =~ hex
+
+      assert %{status: :complete} = await_status(session, hex, :complete, 20_000)
+      assert File.read!(Path.join(base, "mag.bin")) == Enum.join(data)
+      # Both trackers survive the handoff as announce-list.
+      {:ok, torrent} = Bento.decode(File.read!(base <> ".torrent"))
+
+      assert torrent["announce-list"] == [
+               ["https://t.example/announce"],
+               ["https://u.example/announce"]
+             ]
+
+      assert File.exists?(base <> ".torrent")
+    end
+
+    test "a bad magnet is rejected", %{session: session} do
+      assert {:error, _} = Session.add_magnet("magnet:?dn=mag", [], session)
+    end
+
+    test "fetch workers are supervised temporary children, not session links", %{
+      session: session,
+      tmp: tmp,
+      sup: sup
+    } do
+      data = for _ <- 1..2, do: :crypto.strong_rand_bytes(16_384)
+      hashes = Enum.map(data, &:crypto.hash(:sha, &1))
+
+      info = %{
+        "length" => 2 * 16_384,
+        "name" => "sup.bin",
+        "piece length" => 16_384,
+        "pieces" => Enum.join(hashes)
+      }
+
+      metadata = Bento.encode!(info)
+      hex = metadata |> then(&:crypto.hash(:sha, &1)) |> Base.encode16()
+      port = seed_magnet(:crypto.hash(:sha, metadata), metadata, data)
+      base = Path.join(tmp, "sup")
+
+      assert {:ok, ^hex} =
+               Session.add_magnet(
+                 "magnet:?xt=urn:btih:#{hex}",
+                 [base_dir: base, peers: [%Peer{ip_tuple: {127, 0, 0, 1}, port: port}]],
+                 session
+               )
+
+      raw = Base.decode16!(hex)
+      %{fetch: fetch} = :sys.get_state(session).torrents[raw]
+      assert map_size(fetch) == 1
+      [{_mon, pid}] = Map.to_list(fetch)
+      children = DynamicSupervisor.which_children(sup)
+      assert Enum.any?(children, fn {_, cpid, _, _} -> cpid == pid end)
+      {:links, links} = Process.info(session, :links)
+      refute pid in links
+      assert %{status: :complete} = await_status(session, hex, :complete, 20_000)
+    end
+
+    test "a traversal display name never becomes the base directory", %{
+      session: session,
+      tmp: tmp
+    } do
+      data = for _ <- 1..2, do: :crypto.strong_rand_bytes(16_384)
+      hashes = Enum.map(data, &:crypto.hash(:sha, &1))
+
+      info = %{
+        "length" => 2 * 16_384,
+        "name" => "evil.bin",
+        "piece length" => 16_384,
+        "pieces" => Enum.join(hashes)
+      }
+
+      metadata = Bento.encode!(info)
+      hex = metadata |> then(&:crypto.hash(:sha, &1)) |> Base.encode16()
+      # Decodes to ../evil: without --dir the hex id must win.
+      uri = "magnet:?xt=urn:btih:#{hex}&dn=..%2Fevil"
+      port = seed_magnet(:crypto.hash(:sha, metadata), metadata, data)
+
+      File.cd!(tmp, fn ->
+        assert {:ok, ^hex} =
+                 Session.add_magnet(
+                   uri,
+                   [peers: [%Peer{ip_tuple: {127, 0, 0, 1}, port: port}]],
+                   session
+                 )
+
+        raw = Base.decode16!(hex)
+        assert %{base_dir: ^hex, path: path} = :sys.get_state(session).torrents[raw]
+        refute path =~ "evil"
+        assert %{status: :complete} = await_status(session, hex, :complete, 20_000)
+        assert File.dir?(hex)
+      end)
+    end
+
+    test "an unwritable destination exhausts without killing the session", %{
+      session: session,
+      tmp: tmp
+    } do
+      data = for _ <- 1..2, do: :crypto.strong_rand_bytes(16_384)
+      hashes = Enum.map(data, &:crypto.hash(:sha, &1))
+
+      info = %{
+        "length" => 2 * 16_384,
+        "name" => "nowrite.bin",
+        "piece length" => 16_384,
+        "pieces" => Enum.join(hashes)
+      }
+
+      metadata = Bento.encode!(info)
+      hex = metadata |> then(&:crypto.hash(:sha, &1)) |> Base.encode16()
+      uri = "magnet:?xt=urn:btih:#{hex}"
+      port = seed_magnet(:crypto.hash(:sha, metadata), metadata, data)
+      # A file where the directory must go: mkdir and write both fail.
+      blocker = Path.join(tmp, "blocker")
+      File.write!(blocker, "x")
+      base = Path.join(blocker, "mag")
 
       assert {:ok, ^hex} =
                Session.add_magnet(
@@ -1559,13 +1704,32 @@ defmodule TorrentClient.SessionTest do
                  session
                )
 
-      assert %{status: :complete} = await_status(session, hex, :complete, 20_000)
-      assert File.read!(Path.join(base, "mag.bin")) == Enum.join(data)
-      assert File.exists?(base <> ".torrent")
+      assert %{status: :exhausted} = await_status(session, hex, :exhausted, 20_000)
+      assert Process.alive?(session)
     end
 
-    test "a bad magnet is rejected", %{session: session} do
-      assert {:error, _} = Session.add_magnet("magnet:?dn=mag", [], session)
+    test "all discovered peers are tried before exhausting", %{session: session, tmp: tmp} do
+      data = for _ <- 1..2, do: :crypto.strong_rand_bytes(16_384)
+      hashes = Enum.map(data, &:crypto.hash(:sha, &1))
+
+      info = %{
+        "length" => 2 * 16_384,
+        "name" => "queue.bin",
+        "piece length" => 16_384,
+        "pieces" => Enum.join(hashes)
+      }
+
+      metadata = Bento.encode!(info)
+      info_hash = :crypto.hash(:sha, metadata)
+      hex = Base.encode16(info_hash)
+      uri = "magnet:?xt=urn:btih:#{hex}"
+      ports = for _ <- 1..3, do: seed_magnet_reject(info_hash)
+      good = seed_magnet(info_hash, metadata, data)
+      peers = Enum.map(ports ++ [good], &%Peer{ip_tuple: {127, 0, 0, 1}, port: &1})
+      base = Path.join(tmp, "queue")
+
+      assert {:ok, ^hex} = Session.add_magnet(uri, [base_dir: base, peers: peers], session)
+      assert %{status: :complete} = await_status(session, hex, :complete, 30_000)
     end
 
     test "adding the same magnet twice is rejected", %{session: session, tmp: tmp} do
