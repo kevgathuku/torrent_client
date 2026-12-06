@@ -34,6 +34,23 @@ defmodule PeerSupervisorTest do
     pid
   end
 
+  # Supervisor bookkeeping lags the DOWN: poll the child list instead
+  # of sleeping a fixed delay and hoping the reap landed inside it.
+  defp await_no_children(supervisor, deadline \\ nil) do
+    deadline = deadline || System.monotonic_time(:millisecond) + 5_000
+
+    cond do
+      DynamicSupervisor.which_children(supervisor) == [] ->
+        :ok
+
+      System.monotonic_time(:millisecond) > deadline ->
+        raise "timed out waiting for reaped children"
+
+      true ->
+        Process.sleep(20) && await_no_children(supervisor, deadline)
+    end
+  end
+
   test "starts unnamed workers" do
     stub(TorrentClient.NetworkMock, :connect, fn _peer ->
       receive do
@@ -57,9 +74,8 @@ defmodule PeerSupervisorTest do
     ref = Process.monitor(pid)
 
     assert_receive {:DOWN, ^ref, :process, ^pid, {:send_failed, :badarg}}, 2_000
-    Process.sleep(100)
+    await_no_children(supervisor)
 
-    assert DynamicSupervisor.which_children(supervisor) == []
     assert Process.alive?(supervisor)
   end
 
@@ -68,13 +84,17 @@ defmodule PeerSupervisorTest do
 
     supervisor = start_supervised!(PeerSupervisor)
 
-    for _ <- 1..10 do
-      {:ok, _pid} = PeerSupervisor.start_peer(supervisor, worker_opts())
+    refs =
+      for _ <- 1..10 do
+        {:ok, pid} = PeerSupervisor.start_peer(supervisor, worker_opts())
+        Process.monitor(pid)
+      end
+
+    for ref <- refs do
+      assert_receive {:DOWN, ^ref, :process, _, _}, 2_000
     end
 
-    Process.sleep(500)
-
-    assert DynamicSupervisor.which_children(supervisor) == []
+    await_no_children(supervisor)
     assert Process.alive?(supervisor)
   end
 end
