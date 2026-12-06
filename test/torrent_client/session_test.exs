@@ -25,6 +25,7 @@ defmodule TorrentClient.SessionTest do
       craft_private: 3,
       craft_private: 4,
       seed_for: 2,
+      seed_magnet: 3,
       blackhole: 0,
       await_status: 3,
       await_status: 4
@@ -1547,9 +1548,7 @@ defmodule TorrentClient.SessionTest do
       hex = Base.encode16(info_hash)
       uri = "magnet:?xt=urn:btih:#{hex}&dn=mag"
 
-      {listen, port} = magnet_listen!()
-      parent = self()
-      spawn(fn -> magnet_seed_loop(listen, info_hash, metadata, data, parent, 1) end)
+      port = seed_magnet(info_hash, metadata, data)
 
       base = Path.join(tmp, "mag")
 
@@ -1584,159 +1583,12 @@ defmodule TorrentClient.SessionTest do
       hex = metadata |> then(&:crypto.hash(:sha, &1)) |> Base.encode16()
       uri = "magnet:?xt=urn:btih:#{hex}"
 
-      {listen, port} = magnet_listen!()
-
-      spawn(fn ->
-        magnet_seed_loop(listen, :crypto.hash(:sha, metadata), metadata, data, self(), 1)
-      end)
+      port = seed_magnet(:crypto.hash(:sha, metadata), metadata, data)
 
       base = Path.join(tmp, "dup")
       opts = [base_dir: base, peers: [%Peer{ip_tuple: {127, 0, 0, 1}, port: port}]]
       assert {:ok, ^hex} = Session.add_magnet(uri, opts, session)
       assert {:error, :already_added} = Session.add_magnet(uri, opts, session)
     end
-  end
-
-  # Dual-protocol seed: the first connection fetches metadata, later
-  # ones serve pieces. The fetch must finish before the coordinator
-  # dials, so connection order is deterministic.
-  defp magnet_seed_loop(listen, info_hash, metadata, data, parent, n) do
-    {:ok, sock} = :gen_tcp.accept(listen, 10_000)
-    send(parent, {:accepted, n})
-
-    if n == 1 do
-      magnet_metadata_seed(sock, info_hash, metadata)
-    else
-      magnet_piece_seed(sock, info_hash, data)
-    end
-
-    magnet_seed_loop(listen, info_hash, metadata, data, parent, n + 1)
-  end
-
-  defp magnet_metadata_seed(sock, info_hash, metadata) do
-    {:ok, bytes} = :gen_tcp.recv(sock, 68, 5_000)
-    {:ok, %Handshake{info_hash: ^info_hash}} = Handshake.deserialize(bytes)
-
-    :ok =
-      :gen_tcp.send(
-        sock,
-        Handshake.init(info_hash, "FFFFFFFFFFFFFFFFFFFF") |> Handshake.serialize()
-      )
-
-    {:ok, %PeerMessage.Interested{}, <<>>} = magnet_recv(sock)
-    {:ok, %PeerMessage.Unchoke{}, <<>>} = magnet_recv(sock)
-    {:ok, %PeerMessage.HaveNone{}, <<>>} = magnet_recv(sock)
-    {:ok, %PeerMessage.Extended{ext_id: 0, payload: ours}, <<>>} = magnet_recv(sock)
-    {:ok, %{"m" => %{}}} = Bento.decode(ours)
-
-    {:ok, payload} =
-      Bento.encode!(%{"m" => %{"ut_metadata" => 3}, "metadata_size" => byte_size(metadata)})
-      |> then(&{:ok, &1})
-
-    :ok = magnet_send(sock, %PeerMessage.Extended{ext_id: 0, payload: payload})
-    magnet_serve_metadata(sock, metadata, 3)
-  end
-
-  defp magnet_serve_metadata(sock, metadata, ext_id) do
-    Stream.iterate(0, &(&1 + 1))
-    |> Enum.reduce_while(:ok, fn piece, :ok ->
-      magnet_serve_piece(sock, metadata, ext_id, piece)
-    end)
-  end
-
-  defp magnet_serve_piece(sock, metadata, ext_id, piece) do
-    total = byte_size(metadata)
-
-    case magnet_recv(sock) do
-      {:ok, %PeerMessage.Extended{ext_id: ^ext_id, payload: req}, <<>>} ->
-        {:request, ^piece} = TorrentClient.Metadata.parse(req)
-        first = piece * TorrentClient.Metadata.piece_size()
-
-        bytes =
-          binary_part(metadata, first, min(TorrentClient.Metadata.piece_size(), total - first))
-
-        :ok =
-          magnet_send(
-            sock,
-            %PeerMessage.Extended{
-              ext_id: ext_id,
-              payload: TorrentClient.Metadata.data(piece, total, bytes)
-            }
-          )
-
-        if first + byte_size(bytes) >= total, do: {:halt, :ok}, else: {:cont, :ok}
-
-      _other ->
-        {:halt, :ok}
-    end
-  end
-
-  defp magnet_piece_seed(sock, info_hash, data) do
-    {:ok, bytes} = :gen_tcp.recv(sock, 68, 5_000)
-    {:ok, %Handshake{info_hash: ^info_hash}} = Handshake.deserialize(bytes)
-
-    :ok =
-      :gen_tcp.send(
-        sock,
-        Handshake.init(info_hash, "FFFFFFFFFFFFFFFFFFFF") |> Handshake.serialize()
-      )
-
-    {:ok, %PeerMessage.Interested{}, <<>>} = magnet_recv(sock)
-    {:ok, %PeerMessage.Unchoke{}, <<>>} = magnet_recv(sock)
-    {:ok, %PeerMessage.Extended{}, <<>>} = magnet_recv(sock)
-    # The worker offers its canonical set: drain exactly those frames.
-    Enum.each(
-      TorrentClient.FastSet.generate({127, 0, 0, 1}, info_hash, length(data)),
-      fn _ -> {:ok, %PeerMessage.AllowedFast{}, <<>>} = magnet_recv(sock) end
-    )
-
-    total = length(data)
-    :ok = magnet_send(sock, %PeerMessage.Bitfield{bits: full_bits(total)})
-    :ok = magnet_send(sock, %PeerMessage.Unchoke{})
-    magnet_serve_pieces(sock, data)
-  end
-
-  defp magnet_serve_pieces(sock, data) do
-    case magnet_recv(sock) do
-      {:ok, %PeerMessage.Request{index: index, begin: begin, length: length}, <<>>} ->
-        :ok =
-          magnet_send(
-            sock,
-            %PeerMessage.Piece{
-              index: index,
-              begin: begin,
-              block: binary_part(Enum.at(data, index), begin, length)
-            }
-          )
-
-        magnet_serve_pieces(sock, data)
-
-      {:error, _} ->
-        :ok
-    end
-  end
-
-  defp magnet_recv(sock) do
-    with {:ok, <<length::32-big>>} <- :gen_tcp.recv(sock, 4, 5_000),
-         {:ok, payload} <- :gen_tcp.recv(sock, length, 5_000) do
-      PeerMessage.decode(<<length::32-big, payload::binary>>)
-    end
-  end
-
-  defp magnet_send(sock, message) do
-    {:ok, bytes} = PeerMessage.encode(message)
-    :gen_tcp.send(sock, bytes)
-  end
-
-  defp magnet_listen! do
-    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
-    {:ok, port} = :inet.port(listen)
-    {listen, port}
-  end
-
-  defp full_bits(total) do
-    bytes = div(total + 7, 8)
-    pad = 8 * bytes - total
-    <<-1::size(total), 0::size(pad)>>
   end
 end

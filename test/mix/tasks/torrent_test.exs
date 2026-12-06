@@ -6,7 +6,9 @@ defmodule Mix.Tasks.TorrentTest do
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureIO
-  import TorrentSeeds, only: [craft: 3, craft: 4, seed_for: 2, blackhole: 0, await_status: 3]
+
+  import TorrentSeeds,
+    only: [craft: 3, craft: 4, seed_for: 2, seed_magnet: 3, blackhole: 0, await_status: 3]
 
   alias TorrentClient.Session
 
@@ -41,6 +43,44 @@ defmodule Mix.Tasks.TorrentTest do
     end
 
     assert_raise Mix.Error, ~r/usage/, fn -> @task.run(["parse"]) end
+  end
+
+  test "download accepts a magnet link and completes", %{tmp: tmp} do
+    data = for _ <- 1..2, do: :crypto.strong_rand_bytes(16_384)
+    hashes = Enum.map(data, &:crypto.hash(:sha, &1))
+
+    info = %{
+      "length" => 2 * 16_384,
+      "name" => "magnet-cli.bin",
+      "piece length" => 16_384,
+      "pieces" => Enum.join(hashes)
+    }
+
+    metadata = Bento.encode!(info)
+    hex = metadata |> then(&:crypto.hash(:sha, &1)) |> Base.encode16()
+    uri = "magnet:?xt=urn:btih:#{hex}&dn=magnet-cli"
+    port = seed_magnet(:crypto.hash(:sha, metadata), metadata, data)
+    base = Path.join(tmp, "magnet-cli")
+
+    output =
+      capture_io(fn ->
+        @task.run(["download", uri, "--dir", base, "--peer", "127.0.0.1:#{port}"])
+      end)
+
+    assert output =~ "added #{hex}"
+    assert output =~ "complete #{hex}"
+    assert File.read!(Path.join(base, "magnet-cli.bin")) == Enum.join(data)
+  end
+
+  test "download with a bad --peer raises" do
+    assert_raise Mix.Error, ~r/bad --peer/, fn ->
+      @task.run([
+        "download",
+        "magnet:?xt=urn:btih:" <> String.duplicate("a", 40),
+        "--peer",
+        "nope"
+      ])
+    end
   end
 
   test "download of a missing file raises" do
