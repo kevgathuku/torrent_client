@@ -59,18 +59,22 @@ defmodule ServingSock do
       {:ok, <<1>>}
     ]
 
-    Agent.start_link(fn -> {script, data, listener, [], :len} end)
+    Agent.start_link(fn -> {script, data, listener, [], :len, 0} end)
   end
+
+  @doc "Highest simultaneous outstanding requests observed at the seam."
+  def max_outstanding(sock), do: Agent.get(sock, &elem(&1, 5))
 
   @impl true
   def send(sock, bytes) do
-    {_, _, listener, _, _} = Agent.get(sock, & &1)
+    {_, _, listener, _, _, _} = Agent.get(sock, & &1)
     Kernel.send(listener, {:sock_sent, bytes})
 
     case PeerMessage.decode(bytes) do
       {:ok, %PeerMessage.Request{index: 0, begin: begin, length: length}, <<>>} ->
-        Agent.update(sock, fn {script, data, l, pending, stage} ->
-          {script, data, l, pending ++ [{begin, length}], stage}
+        Agent.update(sock, fn {script, data, l, pending, stage, max} ->
+          pending = pending ++ [{begin, length}]
+          {script, data, l, pending, stage, max(max, length(pending))}
         end)
 
       _ ->
@@ -85,11 +89,11 @@ defmodule ServingSock do
     Agent.get_and_update(sock, &next(&1))
   end
 
-  defp next({[head | tail], data, listener, pending, stage}) do
-    {head, {tail, data, listener, pending, stage}}
+  defp next({[head | tail], data, listener, pending, stage, max}) do
+    {head, {tail, data, listener, pending, stage, max}}
   end
 
-  defp next({[], data, listener, [{begin, length} | rest], :len}) do
+  defp next({[], data, listener, [{begin, length} | rest], :len, max}) do
     {:ok, frame} =
       PeerMessage.encode(%PeerMessage.Piece{
         index: 0,
@@ -98,16 +102,16 @@ defmodule ServingSock do
       })
 
     <<len::32-big, payload::binary>> = frame
-    {{:ok, <<len::32-big>>}, {[], data, listener, rest, {:pay, payload}}}
+    {{:ok, <<len::32-big>>}, {[], data, listener, rest, {:pay, payload}, max}}
   end
 
-  defp next({[], data, listener, pending, {:pay, payload}}) do
-    {{:ok, payload}, {[], data, listener, pending, :len}}
+  defp next({[], data, listener, pending, {:pay, payload}, max}) do
+    {{:ok, payload}, {[], data, listener, pending, :len, max}}
   end
 
   # Nothing requested and nothing scripted: loud failure, never a hang.
-  defp next({[], data, listener, [], :len}) do
-    {{:error, :closed}, {[], data, listener, [], :len}}
+  defp next({[], data, listener, [], :len, max}) do
+    {{:error, :closed}, {[], data, listener, [], :len, max}}
   end
 
   @impl true
@@ -1079,6 +1083,10 @@ defmodule PeerWorkerTest do
     assert_requests(Enum.slice(begins, 11, 7))
     for _ <- 1..2, do: assert_receive({:block_progress, 0}, 1_000)
     assert_receive {:piece_complete, ^pid, 0}, 1_000
+    # Batch order alone cannot catch a clamp: a depth-5 worker still
+    # requests begins 5..10 in order, one slot at a time. Outstanding
+    # requests above five prove the depth actually grew.
+    assert ServingSock.max_outstanding(sock) > 5
     assert Process.alive?(pid)
     GenServer.stop(pid, :normal)
     assert_receive {:EXIT, ^pid, :normal}, 1_000
@@ -1798,6 +1806,41 @@ defmodule PeerWorkerTest do
       assert_receive {:EXIT, ^pid, :normal}, 5_000
       assert_receive :seed_done, 5_000
       assert {:ok, ctx.data} == Disk.read_piece(ctx.base, ctx.info, 0)
+    end
+
+    test "a delayed header leaves the payload only the remaining budget", ctx do
+      # Budget 1000ms: header arrives at ~700ms, payload 600ms later.
+      # A fresh budget per read would accept the payload (600 < 1000)
+      # and only fail later on the second block with one block missing;
+      # the shared deadline times the payload out (~300ms left) with
+      # nothing received.
+      info_hash = :crypto.strong_rand_bytes(20)
+      {listen, port} = listen!()
+
+      spawn(fn ->
+        sock = listen |> accept_handshake(info_hash) |> greet(info_hash)
+        send_message(sock, %Unchoke{})
+        {:ok, %Request{index: 0}, <<>>} = recv_frame(sock)
+
+        {:ok, frame} =
+          PeerMessage.encode(%Piece{index: 0, begin: 0, block: binary_part(ctx.data, 0, 16_384)})
+
+        <<len::32-big, payload::binary>> = frame
+        Process.sleep(700)
+        :ok = :gen_tcp.send(sock, <<len::32-big>>)
+        Process.sleep(600)
+        :ok = :gen_tcp.send(sock, payload)
+      end)
+
+      Process.flag(:trap_exit, true)
+
+      {:ok, pid} =
+        PeerWorker.start_link(worker_opts(ctx, info_hash, port, recv_timeout: 1_000))
+
+      assert_receive {:EXIT, ^pid, {:piece_timeout, 0, [{0, 16_384}, {16_384, 16_384}]}},
+                     15_000
+
+      Process.flag(:trap_exit, false)
     end
   end
 end

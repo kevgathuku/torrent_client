@@ -960,23 +960,33 @@ defmodule TorrentClient.PeerWorker do
   defp send_report(%{report_to: pid}, message), do: send(pid, message)
 
   defp recv_message(state, budget) do
-    with {:ok, <<length::32-big>>, state} <- recv_exact(state, 4, budget) do
+    deadline = state.clock.monotonic_ms() + budget
+
+    with {:ok, <<length::32-big>>, state} <-
+           recv_exact(state, 4, time_left(state, deadline, budget)) do
       if length == 0 do
         {:ok, %KeepAlive{}, state}
       else
-        recv_payload(state, length, budget)
+        recv_payload(state, length, deadline, budget)
       end
     end
+  end
+
+  # The budget spans the whole frame: a slow header must not refresh the
+  # payload's allowance, or every frame can spend twice its budget and the
+  # piece deadline slips. The adaptive ceiling still caps each read.
+  defp time_left(state, deadline, budget) do
+    min(budget, max(deadline - state.clock.monotonic_ms(), 0))
   end
 
   # Exact framing: payload holds precisely one message, so the decoded
   # rest is always empty and any error is fail-closed. A declared length
   # beyond anything this torrent can carry stops before buffering.
-  defp recv_payload(state, length, budget) do
+  defp recv_payload(state, length, deadline, budget) do
     if length > max_frame_len(state) do
       {:error, :oversize_frame}
     else
-      with {:ok, payload, state} <- recv_exact(state, length, budget),
+      with {:ok, payload, state} <- recv_exact(state, length, time_left(state, deadline, budget)),
            {:ok, message, _rest} <- PeerMessage.decode(<<length::32-big, payload::binary>>) do
         {:ok, message, state}
       else

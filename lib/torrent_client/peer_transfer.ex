@@ -131,6 +131,12 @@ defmodule TorrentClient.PeerTransfer do
 
   def handle(state, {:piece, index, begin, block}, view) do
     cond do
+      received_block?(state, index, begin) ->
+        # Endgame echo of an already-accepted block: drop it without
+        # re-counting progress. Timed-out answers still reach accept
+        # below — a timeout never lands in received, only in stale.
+        serve(state, view)
+
       expected_block?(state, index, begin, block) ->
         accept(state, index, begin, block, view)
 
@@ -310,6 +316,12 @@ defmodule TorrentClient.PeerTransfer do
     |> Enum.sort_by(fn {begin, _block} -> begin end)
     |> Enum.map_join("", &elem(&1, 1))
   end
+
+  defp received_block?(%{piece: %{index: index}, received: received}, index, begin) do
+    Map.has_key?(received, begin)
+  end
+
+  defp received_block?(_state, _index, _begin), do: false
 
   defp expected_block?(%{piece: %{index: index}, blocks: blocks}, index, begin, block) do
     List.keyfind(blocks, begin, 0) == {begin, byte_size(block)}

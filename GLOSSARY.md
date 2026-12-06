@@ -9,7 +9,7 @@ A download unit identified by its info hash, described by a .torrent file or mag
 _Avoid_: download, job, task
 
 **Piece**:
-A fixed-size chunk of a torrent's content, verified by hash before it counts toward completion.
+A chunk of a torrent's content with the nominal piece length, except the final piece which is shorter when the content is not evenly divisible; verified by hash before it counts toward completion.
 _Avoid_: block, chunk
 
 **Verified piece**:

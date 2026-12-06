@@ -287,6 +287,18 @@ defmodule TorrentClient.PeerTransferTest do
     assert {:report, {:block_progress, 0}} in actions
   end
 
+  test "a duplicate of an already-received block is ignored, not re-counted" do
+    {transfer, _} = assign(init(max_inflight: 2), 0, 2 * @block)
+    {transfer, a1} = PeerTransfer.handle(transfer, {:piece, 0, 0, block(0)}, view())
+    assert {:report, {:block_progress, 0}} in a1
+
+    {transfer, a2} = PeerTransfer.handle(transfer, {:piece, 0, 0, block(0)}, view())
+    refute Enum.any?(a2, &match?({:report, _}, &1))
+    refute Enum.any?(a2, &match?({:verify, _}, &1))
+    assert map_size(transfer.received) == 1
+    assert transfer.progress_since == 1
+  end
+
   test "unknown events are the worker's business: no state change, no actions" do
     {transfer, _} = assign(init(), 0, @block)
 
