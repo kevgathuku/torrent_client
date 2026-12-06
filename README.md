@@ -26,6 +26,7 @@ with DHT fallback, download with resume:
 
 ```bash
 mix torrent download path/to/file.torrent --dir ~/downloads
+mix torrent download "magnet:?xt=urn:btih:<hex>" --dir ~/downloads --peer 127.0.0.1:6881
 ```
 
 The session announces to every tracker and the DHT swarm in parallel,
@@ -39,12 +40,19 @@ re-announced on a bounded backoff instead of giving up at once; once it
 makes progress, give-ups stay terminal and `resume` retries manually.
 Completed torrents stop: the client downloads but does not seed.
 
+Magnet links resolve through the swarm first: the metadata is fetched
+from peers (DHT or `--peer`, repeatable), SHA-1 verified against the
+info hash, saved next to the download as `<dir>.torrent`, and then the
+normal download runs. Tracker announce waits for the handoff, since it
+needs the total length the magnet never states.
+
 ## All commands
 
 ```bash
 mix torrent --log-level debug download path/to/file.torrent   # per-invocation console log level
 mix torrent parse path/to/file.torrent            # info-hash, piece count, total bytes
-mix torrent download path/to/file.torrent [--dir DIR] [--timeout MS]
+mix torrent download path/to/file.torrent [--dir DIR] [--timeout MS] [--peer HOST:PORT]
+mix torrent download "magnet:?xt=urn:btih:<hex>" [--dir DIR] [--peer HOST:PORT]
 mix torrent status                                # every torrent: id, status, path, dir
 mix torrent status <id-or-path>                   # filter to one torrent
 mix torrent pause <id-or-path>                    # stop its workers, keep state
@@ -74,6 +82,7 @@ call `TorrentClient.Session` (`Node.connect/1` + `:rpc.call/4`).
 
 ```elixir
 {:ok, id} = TorrentClient.Session.add_torrent("path/to/file.torrent", base_dir: "~/downloads")
+{:ok, id} = TorrentClient.Session.add_magnet("magnet:?xt=urn:btih:<hex>", base_dir: "~/downloads")
 TorrentClient.Session.status()          # [%{id: _, path: _, base_dir: _, status: _}]
 TorrentClient.Session.pause(id)
 TorrentClient.Session.resume(id)

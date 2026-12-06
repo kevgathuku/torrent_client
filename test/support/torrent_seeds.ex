@@ -139,12 +139,6 @@ defmodule TorrentSeeds do
     :gen_tcp.send(sock, bytes)
   end
 
-  defp full_bits(total) do
-    bytes = div(total + 7, 8)
-    pad = 8 * bytes - total
-    <<-1::size(total), 0::size(pad)>>
-  end
-
   # Minimal single-file .torrent around random data. `extra` merges
   # additional top-level keys (e.g. `%{"url-list" => [...]}` for webseed
   # torrents) without touching the info dict the hash covers.
