@@ -22,7 +22,7 @@ defmodule TorrentClient.DhtServer do
 
   @closest_nodes 8
 
-  @doc "Start the node. Opts: `:name`, `:port` (default 0), `:node_id`, `:bootstrap_nodes`, `:dht_cache_path` (nil disables persistence)."
+  @doc "Start the node. Opts: `:name`, `:port` (default 0), `:node_id`, `:bootstrap_nodes`, `:dht_cache_path` (nil disables persistence), `:udp` (datagram socket impl), `:clock` (monotonic-ms impl), `:disk` (cache file impl)."
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
     {name, opts} = Keyword.pop(opts, :name, __MODULE__)
@@ -42,7 +42,9 @@ defmodule TorrentClient.DhtServer do
         node_id: snapshot.node_id,
         bootstrap: snapshot.bootstrap_nodes,
         table: snapshot.table_nodes,
-        timeout_ms: Keyword.get(opts, :lookup_timeout, 15_000)
+        timeout_ms: Keyword.get(opts, :lookup_timeout, 15_000),
+        udp: Keyword.get(opts, :udp, TorrentClient.Udp),
+        clock: Keyword.get(opts, :clock, TorrentClient.Clock)
       )
     end)
   end
@@ -63,11 +65,14 @@ defmodule TorrentClient.DhtServer do
     port = Keyword.get(opts, :port, 0)
     node_id = Keyword.get(opts, :node_id, Dht.generate_id())
     cache_path = Keyword.get(opts, :dht_cache_path)
+    udp = Keyword.get(opts, :udp, TorrentClient.Udp)
+    clock = Keyword.get(opts, :clock, TorrentClient.Clock)
+    disk = Keyword.get(opts, :disk, TorrentClient.Disk)
 
-    {:ok, socket} = :gen_udp.open(port, [:binary, active: true])
+    {:ok, socket} = udp.open(port, [:binary, active: true])
 
     table =
-      Enum.reduce(load_cache(cache_path), DhtTable.new(node_id), fn node, table ->
+      Enum.reduce(load_cache(disk, cache_path), DhtTable.new(node_id), fn node, table ->
         case DhtTable.insert(table, node) do
           {:ok, table} -> table
           {:full, table} -> table
@@ -77,6 +82,9 @@ defmodule TorrentClient.DhtServer do
     {:ok,
      %{
        socket: socket,
+       udp: udp,
+       clock: clock,
+       disk: disk,
        node_id: node_id,
        table: table,
        last_seen: %{},
@@ -97,7 +105,10 @@ defmodule TorrentClient.DhtServer do
   end
 
   def handle_call(:port, _from, state) do
-    {:reply, :inet.port(state.socket), state}
+    case state.udp.sockname(state.socket) do
+      {:ok, {_ip, port}} -> {:reply, {:ok, port}, state}
+      {:error, _} = err -> {:reply, err, state}
+    end
   end
 
   # Failure reports carry the lookup's start time: an endpoint seen
@@ -107,7 +118,7 @@ defmodule TorrentClient.DhtServer do
   @impl true
   def handle_cast({:learn, nodes, failed, started_at}, state)
       when is_list(nodes) and is_list(failed) and is_integer(started_at) do
-    now = System.monotonic_time(:millisecond)
+    now = state.clock.monotonic_ms()
 
     {table, last_seen} =
       Enum.reduce(nodes, {state.table, state.last_seen}, fn {:node, _id, ip, port} = node,
@@ -198,17 +209,17 @@ defmodule TorrentClient.DhtServer do
   end
 
   defp reply(state, ip, port, txid, values) do
-    :gen_udp.send(state.socket, ip, port, Dht.encode_response(txid, values))
+    state.udp.send(state.socket, ip, port, Dht.encode_response(txid, values))
     state
   end
 
   defp reply_error(state, ip, port, txid) do
-    :gen_udp.send(state.socket, ip, port, Dht.encode_error(txid, 201, "not implemented"))
+    state.udp.send(state.socket, ip, port, Dht.encode_error(txid, 201, "not implemented"))
     state
   end
 
   defp learn(state, id, ip, port) when byte_size(id) == 20 do
-    now = System.monotonic_time(:millisecond)
+    now = state.clock.monotonic_ms()
 
     case DhtTable.insert(state.table, {:node, id, ip, port}) do
       {:ok, table} ->
@@ -231,7 +242,7 @@ defmodule TorrentClient.DhtServer do
     %{state | learned_since_save: 0}
   end
 
-  defp save_cache(%{cache_path: path, table: table}) do
+  defp save_cache(%{disk: disk, cache_path: path, table: table}) do
     nodes =
       table
       |> DhtTable.closest(:binary.copy(<<255>>, 20), 200)
@@ -239,18 +250,18 @@ defmodule TorrentClient.DhtServer do
         %{"id" => id, "ip" => to_string(:inet.ntoa(ip)), "port" => port}
       end)
 
-    with :ok <- File.mkdir_p(Path.dirname(path)),
+    with :ok <- disk.mkdir_p(Path.dirname(path)),
          {:ok, bin} <- Bento.encode(%{"nodes" => nodes}) do
-      File.write(path, bin)
+      disk.write(path, bin)
     else
       _ -> :ok
     end
   end
 
-  defp load_cache(nil), do: []
+  defp load_cache(_disk, nil), do: []
 
-  defp load_cache(path) do
-    with {:ok, bin} <- File.read(path),
+  defp load_cache(disk, path) do
+    with {:ok, bin} <- disk.read(path),
          {:ok, %{"nodes" => nodes}} <- Bento.decode(bin) do
       Enum.flat_map(nodes, &parse_cached/1)
     else

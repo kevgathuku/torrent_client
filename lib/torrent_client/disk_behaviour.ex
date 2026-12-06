@@ -17,6 +17,9 @@ defmodule TorrentClient.DiskBehaviour do
   @doc "Delete a single file (torrent removal; directories are never wiped)."
   @callback delete(path :: Path.t()) :: :ok | {:error, term()}
 
+  @doc "Ensure a directory path exists (cache files and similar)."
+  @callback mkdir_p(path :: Path.t()) :: :ok | {:error, term()}
+
   @doc "Create parent dirs and size every file in the torrent layout."
   @callback init_layout(base_dir :: Path.t(), info :: map()) :: :ok | {:error, term()}
 

@@ -1,21 +1,26 @@
 defmodule TorrentClient.DhtDiscoveryTest do
   @moduledoc """
-  Peer discovery through DHT alone: a dead tracker plus a loopback DHT
-  node serving a real loopback seed still downloads to completion. The
+  Peer discovery through DHT alone, end to end: the DHT socket is
+  scripted and time is virtual, while the seed speaks real TCP. The
   coordinator needs no DHT branch — DHT peers arrive as plain peers
   through the shared announce path.
   """
 
-  use ExUnit.Case, async: true
+  # The DHT announce worker is spawned unlinked, so private-mode test
+  # doubles cannot see it through $callers; global mode makes the
+  # scripted transport visible to the whole announce subtree. This
+  # module runs synchronously (async: false), so its global stubs
+  # cannot leak into concurrently running tests.
+  use ExUnit.Case, async: false
 
   import Mox
-  setup :set_mox_private
+  setup :set_mox_global
   setup :verify_on_exit!
 
   import TorrentSeeds,
     only: [craft: 4, craft: 5, craft_private: 4, seed_for: 2, await_status: 4]
 
-  alias TorrentClient.Session
+  alias TorrentClient.{ClockMock, Dht, Session, UdpMock}
 
   setup do
     sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
@@ -27,9 +32,44 @@ defmodule TorrentClient.DhtDiscoveryTest do
     %{sup: sup, name: name, tmp: tmp}
   end
 
+  defp virtual_clock(start \\ 0, step \\ 100) do
+    {:ok, clock} = Agent.start_link(fn -> start end)
+    stub(ClockMock, :monotonic_ms, fn -> Agent.get_and_update(clock, &{&1, &1 + step}) end)
+  end
+
+  # Scripted DHT transport for one session: values served for the
+  # torrent's info-hash, trackers dead. Returns the script agent.
+  defp scripted_dht(values) do
+    virtual_clock()
+    script = DhtSocketScript.new(%{respond: values})
+    DhtSocketScript.attach(UdpMock, script)
+    stub(UdpMock, :exchange, fn _, _, _, _, _ -> {:error, :no_tracker} end)
+    script
+  end
+
+  defp start_session_with_dht(sup, name, tmp, cache, extra \\ []) do
+    opts =
+      Keyword.merge(
+        [
+          name: name,
+          supervisor: sup,
+          announce_timeout: 200,
+          announce_retry_backoffs: [50, 50],
+          dht: true,
+          dht_name: :"#{name}_dht",
+          dht_bootstrap_nodes: [{{127, 0, 0, 1}, 9_999}],
+          dht_cache_path: Path.join(tmp, cache),
+          udp: UdpMock,
+          clock: ClockMock
+        ],
+        extra
+      )
+
+    start_supervised!(Supervisor.child_spec({Session, opts}, id: name))
+  end
+
   test "many hanging trackers do not drop DHT peers", %{sup: sup, tmp: tmp} do
-    ports = hang_trackers(1_200)
-    tiers = [Enum.map(ports, &"udp://127.0.0.1:#{&1}/announce")]
+    tiers = [for(i <- 1..1_200, do: "udp://hang-#{i}.example:6881/announce")]
 
     {path, raw_info, data} =
       craft(tmp, "many", 1, "udp://127.0.0.1:9/announce", %{"announce-list" => tiers})
@@ -38,7 +78,8 @@ defmodule TorrentClient.DhtDiscoveryTest do
     seed = seed_for(raw_info, data)
     lan_seed = %{seed | ip_tuple: lan_ip()}
     ih = Torrent.info_hash(raw_info) |> Base.decode16!()
-    {:ok, _, dht_port} = DhtNet.start_link(values: %{ih => [lan_seed]})
+
+    scripted_dht(%{ih => [Dht.encode_peers([lan_seed])]})
     name = :"dht_many_#{:erlang.unique_integer([:positive])}"
 
     session =
@@ -52,12 +93,19 @@ defmodule TorrentClient.DhtDiscoveryTest do
              announce_retry_backoffs: [],
              dht: true,
              dht_name: :"#{name}_dht",
-             dht_bootstrap_nodes: [{{127, 0, 0, 1}, dht_port}],
-             dht_cache_path: Path.join(tmp, "dht-many.dat")
+             dht_bootstrap_nodes: [{{127, 0, 0, 1}, 9_999}],
+             dht_cache_path: Path.join(tmp, "dht-many.dat"),
+             udp: UdpMock,
+             clock: ClockMock
            ]},
           id: name
         )
       )
+
+    # Every tracker query hangs until the per-query timeout kills it:
+    # 150 batches at 50 ms each outlast the old fixed wait, while DHT
+    # peers (scripted, instant) must still land.
+    stub(UdpMock, :exchange, fn _, _, _, _, _ -> Process.sleep(:infinity) end)
 
     assert {:ok, id} = Session.add_torrent(path, [base_dir: base], session)
     assert %{status: :complete} = await_status(session, id, :complete, 30_000)
@@ -69,26 +117,9 @@ defmodule TorrentClient.DhtDiscoveryTest do
     seed = seed_for(raw_info, data)
     lan_seed = %{seed | ip_tuple: lan_ip()}
     ih = Torrent.info_hash(raw_info) |> Base.decode16!()
-    {:ok, _, dht_port} = DhtNet.start_link(values: %{ih => [lan_seed]})
+    scripted_dht(%{ih => [Dht.encode_peers([lan_seed])]})
     name = :"dht_priv_#{:erlang.unique_integer([:positive])}"
-
-    session =
-      start_supervised!(
-        Supervisor.child_spec(
-          {Session,
-           [
-             name: name,
-             supervisor: sup,
-             announce_timeout: 200,
-             announce_retry_backoffs: [],
-             dht: true,
-             dht_name: :"#{name}_dht",
-             dht_bootstrap_nodes: [{{127, 0, 0, 1}, dht_port}],
-             dht_cache_path: Path.join(tmp, "dht-priv.dat")
-           ]},
-          id: name
-        )
-      )
+    session = start_session_with_dht(sup, name, tmp, "dht-priv.dat", announce_retry_backoffs: [])
 
     assert {:ok, id} = Session.add_torrent(path, [base_dir: base], session)
     assert %{status: :exhausted} = await_status(session, id, :exhausted, 15_000)
@@ -108,53 +139,12 @@ defmodule TorrentClient.DhtDiscoveryTest do
     # on all interfaces).
     lan = lan_ip()
     lan_seed = %{seed | ip_tuple: lan}
-
-    {:ok, _, dht_port} =
-      DhtNet.start_link(
-        values: %{(Torrent.info_hash(raw_info) |> Base.decode16!()) => [lan_seed]}
-      )
-
-    session =
-      start_supervised!(
-        Supervisor.child_spec(
-          {Session,
-           [
-             name: name,
-             supervisor: sup,
-             announce_timeout: 200,
-             announce_retry_backoffs: [50, 50],
-             dht: true,
-             dht_name: :"#{name}_dht",
-             dht_bootstrap_nodes: [{{127, 0, 0, 1}, dht_port}],
-             dht_cache_path: Path.join(tmp, "dht-cache.dat")
-           ]},
-          id: name
-        )
-      )
+    ih = Torrent.info_hash(raw_info) |> Base.decode16!()
+    scripted_dht(%{ih => [Dht.encode_peers([lan_seed])]})
+    session = start_session_with_dht(sup, name, tmp, "dht-cache.dat")
 
     assert {:ok, id} = Session.add_torrent(path, [base_dir: base], session)
     assert %{status: :complete} = await_status(session, id, :complete, 15_000)
-  end
-
-  # Sockets that accept datagrams and never answer: every query
-  # burns its full timeout, so the fan-out spans many batches.
-  defp hang_trackers(n) do
-    for _ <- 1..n do
-      {:ok, sock} = :gen_udp.open(0, [:binary, active: false])
-      {:ok, port} = :inet.port(sock)
-      {sock, port}
-    end
-    |> Enum.map(fn {sock, port} ->
-      spawn_link(fn -> hang_loop(sock) end)
-      port
-    end)
-  end
-
-  defp hang_loop(sock) do
-    case :gen_udp.recv(sock, 0, 10_000) do
-      {:ok, _} -> hang_loop(sock)
-      {:error, _} -> hang_loop(sock)
-    end
   end
 
   # First non-loopback IPv4: the only self-dialable address the DHT

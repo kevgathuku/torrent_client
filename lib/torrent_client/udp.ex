@@ -31,4 +31,27 @@ defmodule TorrentClient.Udp do
 
   defp family(address) when tuple_size(address) == 4, do: :inet
   defp family(_address), do: :inet6
+
+  @impl true
+  def open(port, opts), do: :gen_udp.open(port, opts)
+
+  @impl true
+  def send(socket, ip, port, data), do: :gen_udp.send(socket, ip, port, data)
+
+  @impl true
+  def recv(socket, length, timeout), do: :gen_udp.recv(socket, length, timeout)
+
+  @impl true
+  def close(socket), do: :gen_udp.close(socket)
+
+  @impl true
+  def sockname(socket), do: :inet.sockname(socket)
+
+  @impl true
+  def resolve(host) when is_binary(host) do
+    case :inet.gethostbyname(String.to_charlist(host)) do
+      {:ok, {:hostent, _, _, :inet, _, [ip | _]}} -> {:ok, ip}
+      _ -> {:error, :unresolvable}
+    end
+  end
 end

@@ -54,7 +54,8 @@ defmodule TorrentClient.Session do
   (default 15/30/60/120 s), `:dht` (default true: run a DHT node alongside
   the session), `:dht_name`, `:dht_port`, `:dht_bootstrap_nodes`,
   `:dht_lookup_timeout` ms (default 12 000), `:dht_cache_path` (defaults
-  to a per-user cache file; nil disables persistence), plus
+  to a per-user cache file; nil disables persistence), `:clock`
+  (monotonic-ms impl driving DHT timing), plus
   coordinator pass-throughs
   (`:max_peers`, `:max_inflight`, `:recv_timeout`, `:piece_timeout`,
   `:watchdog_timeout`, `:encryption`, `:transport`).
@@ -138,6 +139,7 @@ defmodule TorrentClient.Session do
        pending: %{},
        disk: Keyword.get(opts, :disk, Disk),
        udp: Keyword.get(opts, :udp, TorrentClient.Udp),
+       clock: Keyword.get(opts, :clock, TorrentClient.Clock),
        supervisor: supervisor,
        dht: start_dht(opts, supervisor),
        announce_timeout: Keyword.get(opts, :announce_timeout, 35_000),
@@ -515,6 +517,9 @@ defmodule TorrentClient.Session do
       server_opts = [
         name: name,
         port: Keyword.get(opts, :dht_port, 0),
+        udp: Keyword.get(opts, :udp, TorrentClient.Udp),
+        clock: Keyword.get(opts, :clock, TorrentClient.Clock),
+        disk: Keyword.get(opts, :disk, Disk),
         dht_cache_path:
           Keyword.get(
             opts,
@@ -612,7 +617,7 @@ defmodule TorrentClient.Session do
   defp start_announce(state, entry, torrent) do
     ref = make_ref()
     server = self()
-    edge = Map.take(state, [:peer_id, :port, :udp, :dht, :dht_lookup_timeout])
+    edge = Map.take(state, [:peer_id, :port, :udp, :clock, :dht, :dht_lookup_timeout])
 
     {_pid, mon} =
       spawn_monitor(fn -> send(server, {:announced, ref, announce_peers(edge, entry)}) end)
@@ -905,7 +910,9 @@ defmodule TorrentClient.Session do
   defp dht_peers(state, entry) do
     task =
       TorrentClient.DhtServer.peers_for(state.dht, entry.raw,
-        lookup_timeout: state.dht_lookup_timeout
+        lookup_timeout: state.dht_lookup_timeout,
+        udp: state.udp,
+        clock: state.clock
       )
 
     case Task.await(task, state.dht_lookup_timeout + 5_000) do

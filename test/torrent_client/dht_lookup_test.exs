@@ -1,89 +1,88 @@
 defmodule TorrentClient.DhtLookupTest do
   @moduledoc """
   Lookup robustness against hostile networks: flooding peers and
-  malformed responses must not wedge or crash the crawl.
+  malformed responses must not wedge or crash the crawl. Everything
+  runs on a scripted socket with virtual time — no real UDP, no
+  wall-clock waits.
   """
-  # Sync module by design: the flood test saturates schedulers, which
-  # would starve co-running async tests' timeouts.
-  use ExUnit.Case, async: false
+  use ExUnit.Case, async: true
 
-  alias DhtNet
-  alias TorrentClient.{Dht, DhtLookup}
+  import Mox
+  setup :set_mox_private
+  setup :verify_on_exit!
 
-  @moduletag :capture_log
+  alias TorrentClient.{ClockMock, Dht, DhtLookup, UdpMock}
 
-  test "non-binary values entries are dropped without crashing" do
-    ih = :crypto.strong_rand_bytes(20)
-    good = %Peer{ip_tuple: {1, 2, 3, 4}, port: 6881}
-    bad = %Peer{ip_tuple: {0, 0, 0, 0}, port: 0}
-
-    {:ok, _pid, port} =
-      DhtNet.start_link(raw_values: %{ih => [300, Dht.encode_peers([bad, good])]})
-
-    assert {:ok, %{peers: [^good]}} =
-             DhtLookup.lookup(ih,
-               node_id: :crypto.strong_rand_bytes(20),
-               bootstrap: [{{127, 0, 0, 1}, port}],
-               table: [],
-               timeout_ms: 2_000
-             )
+  defp virtual_clock(start \\ 0, step \\ 100) do
+    {:ok, clock} = Agent.start_link(fn -> start end)
+    stub(ClockMock, :monotonic_ms, fn -> Agent.get_and_update(clock, &{&1, &1 + step}) end)
   end
 
   test "a flooding peer cannot wedge the lookup past its deadline" do
-    {:ok, sock} = :gen_udp.open(0, [:binary, active: false])
-    {:ok, port} = :inet.port(sock)
+    virtual_clock()
+    script = DhtSocketScript.new(%{fallback: {:ok, {{127, 0, 0, 1}, 1, :binary.copy(<<9>>, 40)}}})
+    DhtSocketScript.attach(UdpMock, script)
     ih = :crypto.strong_rand_bytes(20)
-    test = self()
-
-    # One sprayer only matches the consumer's pace (the queue random-
-    # walks empty); oversubscribing the schedulers with a sprayer pool
-    # keeps the queue behind the drops full, so a deadline-blind
-    # collect would spin until the spray stops.
-    spawn(fn -> spotter(sock, test, 4_000) end)
-
-    t0 = System.monotonic_time(:millisecond)
 
     task =
       Task.async(fn ->
         DhtLookup.lookup(ih,
           node_id: :crypto.strong_rand_bytes(20),
-          bootstrap: [{{127, 0, 0, 1}, port}],
+          bootstrap: [{{127, 0, 0, 1}, 9_999}],
           table: [],
-          timeout_ms: 1_000
+          timeout_ms: 1_000,
+          udp: UdpMock,
+          clock: ClockMock
         )
       end)
 
-    assert_receive :flooding, 5_000
-    assert {:ok, %{peers: []}} = Task.await(task, 15_000)
-    assert System.monotonic_time(:millisecond) - t0 < 3_500
+    # Instant: virtual time passes the deadline after a few collects
+    # while the chatter never stops. Unfixed code spins here forever.
+    assert {:ok, %{peers: []}} = Task.await(task, 5_000)
   end
 
-  # Learn the lookup's address from its first query, then spray noise
-  # at it from a pool for the whole window: every packet decodes to
-  # nothing, so a deadline-blind collect would spin until the spray
-  # stops.
-  defp spotter(sock, test, window_ms) do
-    {:ok, {ip, port, _}} = :gen_udp.recv(sock, 0, 5_000)
-    send(test, :flooding)
-    deadline = System.monotonic_time(:millisecond) + window_ms
+  test "non-binary values entries are dropped without crashing" do
+    virtual_clock()
+    ih = :crypto.strong_rand_bytes(20)
+    good = %Peer{ip_tuple: {1, 2, 3, 4}, port: 6881}
+    bad = %Peer{ip_tuple: {0, 0, 0, 0}, port: 0}
 
-    # One socket serializes all senders on its port lock, so a shared
-    # socket caps the pool at one sender's rate: each sprayer sends on
-    # its own socket to actually outproduce the consumer.
-    for _ <- 1..6 do
-      spawn(fn ->
-        {:ok, ssock} = :gen_udp.open(0, [:binary, active: false])
-        spray(ssock, ip, port, deadline)
-      end)
-    end
+    script =
+      DhtSocketScript.new(%{
+        respond: %{ih => [300, Dht.encode_peers([bad, good])]}
+      })
+
+    DhtSocketScript.attach(UdpMock, script)
+
+    assert {:ok, %{peers: [^good], failed: []}} =
+             DhtLookup.lookup(ih,
+               node_id: :crypto.strong_rand_bytes(20),
+               bootstrap: [{{127, 0, 0, 1}, 9_999}],
+               table: [],
+               timeout_ms: 2_000,
+               udp: UdpMock,
+               clock: ClockMock
+             )
   end
 
-  defp spray(sock, ip, port, deadline) do
-    if System.monotonic_time(:millisecond) < deadline do
-      # Outrunning the consumer fills the buffer; dropped sends are
-      # fine, the queue behind them stays full.
-      _ = :gen_udp.send(sock, ip, port, :crypto.strong_rand_bytes(40))
-      spray(sock, ip, port, deadline)
-    end
+  test "hostnames resolve through the socket seam" do
+    virtual_clock()
+    script = DhtSocketScript.new()
+    DhtSocketScript.attach(UdpMock, script)
+    stub(UdpMock, :resolve, fn "router.example" -> {:ok, {127, 0, 0, 1}} end)
+    ih = :crypto.strong_rand_bytes(20)
+
+    assert {:ok, %{failed: [{{127, 0, 0, 1}, 6_881}]}} =
+             DhtLookup.lookup(ih,
+               node_id: :crypto.strong_rand_bytes(20),
+               bootstrap: [{"router.example", 6_881}],
+               table: [],
+               timeout_ms: 500,
+               udp: UdpMock,
+               clock: ClockMock
+             )
+
+    assert [{_, _, query}] = DhtSocketScript.sent(script) |> Enum.take(-1)
+    assert {:query, _, "get_peers", _} = Dht.decode_packet(query)
   end
 end

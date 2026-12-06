@@ -29,6 +29,9 @@ defmodule TorrentClient.Disk do
   @impl true
   def delete(path), do: File.rm(path)
 
+  @impl true
+  def mkdir_p(path), do: File.mkdir_p(path)
+
   @doc "Resume file for a download dir (dotfile, colocated per torrent)."
   @spec resume_path(Path.t()) :: Path.t()
   def resume_path(base_dir), do: Path.join(base_dir, ".resume")

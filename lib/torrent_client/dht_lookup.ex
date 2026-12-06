@@ -5,6 +5,10 @@ defmodule TorrentClient.DhtLookup do
   closest unqueried nodes, and collect compact peers until enough arrive
   or the budget runs out. The socket closes with the caller, so nothing
   leaks when the caller goes away first.
+
+  Sockets, clock, and transaction ids arrive through opts (`:udp`,
+  `:clock`, `:txid`), so tests script the network and time instead of
+  racing them; production defaults use the real edge.
   """
 
   alias TorrentClient.Dht
@@ -18,9 +22,10 @@ defmodule TorrentClient.DhtLookup do
   @doc """
   Find peers for `info_hash` (20 bytes). Options: `:node_id`,
   `:bootstrap` (`[{host_or_ip, port}]`), `:table` (known nodes),
-  `:timeout_ms`, `:alpha`, `:max_rounds`. Always returns peers plus
-  the nodes learned along the way (for the server table); empty on
-  total failure, never a crash.
+  `:timeout_ms`, `:alpha`, `:max_rounds`, `:udp` (datagram socket impl),
+  `:clock` (monotonic-ms impl), `:txid` (transaction-id fun). Always
+  returns peers plus the nodes learned along the way (for the server
+  table); empty on total failure, never a crash.
   """
   @spec lookup(binary(), keyword()) ::
           {:ok, %{started_at: integer(), peers: [Peer.t()], nodes: [tuple()], failed: [tuple()]}}
@@ -29,16 +34,22 @@ defmodule TorrentClient.DhtLookup do
     timeout = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
     alpha = Keyword.get(opts, :alpha, @default_alpha)
     max_rounds = Keyword.get(opts, :max_rounds, @default_max_rounds)
+    udp = Keyword.get(opts, :udp, TorrentClient.Udp)
+    clock = Keyword.get(opts, :clock, TorrentClient.Clock)
+    new_txid = Keyword.get(opts, :txid, fn -> :crypto.strong_rand_bytes(2) end)
 
-    case :gen_udp.open(0, [:binary, active: false]) do
+    case udp.open(0, [:binary, active: false]) do
       {:ok, sock} ->
-        seeds = resolve_all(Keyword.get(opts, :bootstrap, []))
+        seeds = resolve_all(Keyword.get(opts, :bootstrap, []), udp)
         cands = index_by_endpoint(seeds ++ Keyword.get(opts, :table, []))
-        started_at = System.monotonic_time(:millisecond)
+        started_at = clock.monotonic_ms()
         deadline = started_at + timeout
 
         ctx = %{
           sock: sock,
+          udp: udp,
+          clock: clock,
+          txid: new_txid,
           node_id: node_id,
           ih: info_hash,
           deadline: deadline,
@@ -49,7 +60,7 @@ defmodule TorrentClient.DhtLookup do
         {peers, learned, failed} =
           walk(ctx, cands, MapSet.new(), [], [], [], 0)
 
-        :gen_udp.close(sock)
+        udp.close(sock)
 
         {:ok,
          %{
@@ -75,7 +86,7 @@ defmodule TorrentClient.DhtLookup do
       rounds >= ctx.max_rounds ->
         {peers, learned, failed}
 
-      System.monotonic_time(:millisecond) >= ctx.deadline ->
+      ctx.clock.monotonic_ms() >= ctx.deadline ->
         {peers, learned, failed}
 
       length(peers) >= @target_peers ->
@@ -122,9 +133,9 @@ defmodule TorrentClient.DhtLookup do
   defp round(ctx, endpoints, cands, queried, peers, learned) do
     pending =
       Map.new(endpoints, fn {ip, port} = endpoint ->
-        txid = :crypto.strong_rand_bytes(2)
+        txid = ctx.txid.()
 
-        :gen_udp.send(
+        ctx.udp.send(
           ctx.sock,
           ip,
           port,
@@ -138,35 +149,35 @@ defmodule TorrentClient.DhtLookup do
 
     {cands, peers, learned, pending} =
       collect(
-        ctx.sock,
+        ctx,
         pending,
         cands,
         peers,
         learned,
-        min(ctx.deadline, System.monotonic_time(:millisecond) + @round_recv_ms)
+        min(ctx.deadline, ctx.clock.monotonic_ms() + @round_recv_ms)
       )
 
     {cands, queried, peers, learned, Map.values(pending)}
   end
 
-  defp collect(_sock, pending, cands, peers, learned, _deadline) when map_size(pending) == 0 do
+  defp collect(_ctx, pending, cands, peers, learned, _deadline) when map_size(pending) == 0 do
     {cands, peers, learned, pending}
   end
 
-  defp collect(sock, pending, cands, peers, learned, deadline) do
+  defp collect(ctx, pending, cands, peers, learned, deadline) do
     # A queued packet with an expired deadline must not buy another
     # round: chatter past the deadline would otherwise spin forever.
-    if System.monotonic_time(:millisecond) >= deadline do
+    if ctx.clock.monotonic_ms() >= deadline do
       {cands, peers, learned, pending}
     else
-      wait = max(deadline - System.monotonic_time(:millisecond), 0)
+      wait = max(deadline - ctx.clock.monotonic_ms(), 0)
 
-      case :gen_udp.recv(sock, 0, wait) do
+      case ctx.udp.recv(ctx.sock, 0, wait) do
         {:ok, {ip, port, packet}} ->
           {pending, cands, peers, learned} =
             handle_packet(packet, {ip, port}, pending, cands, peers, learned)
 
-          collect(sock, pending, cands, peers, learned, deadline)
+          collect(ctx, pending, cands, peers, learned, deadline)
 
         {:error, _} ->
           {cands, peers, learned, pending}
@@ -234,22 +245,22 @@ defmodule TorrentClient.DhtLookup do
 
   defp merge_peers(peers, _), do: peers
 
-  defp resolve_all(bootstrap) do
-    Enum.flat_map(bootstrap, &resolve_one/1)
+  defp resolve_all(bootstrap, udp) do
+    Enum.flat_map(bootstrap, &resolve_one(&1, udp))
   end
 
-  defp resolve_one({:node, _id, _ip, _port} = node), do: [node]
+  defp resolve_one({:node, _id, _ip, _port} = node, _udp), do: [node]
 
-  defp resolve_one({ip, port}) when is_tuple(ip) and is_integer(port) do
+  defp resolve_one({ip, port}, _udp) when is_tuple(ip) and is_integer(port) do
     [{:node, :unknown, ip, port}]
   end
 
-  defp resolve_one({host, port}) when is_integer(port) do
-    case :inet.gethostbyname(String.to_charlist(to_string(host))) do
-      {:ok, {:hostent, _, _, :inet, _, [ip | _]}} -> [{:node, :unknown, ip, port}]
+  defp resolve_one({host, port}, udp) when is_integer(port) do
+    case udp.resolve(to_string(host)) do
+      {:ok, ip} -> [{:node, :unknown, ip, port}]
       _ -> []
     end
   end
 
-  defp resolve_one(_), do: []
+  defp resolve_one(_, _), do: []
 end
