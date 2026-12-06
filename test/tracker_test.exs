@@ -56,6 +56,36 @@ defmodule TrackerTest do
     end
   end
 
+  # Bento only encodes ints, binaries, lists, and string-keyed dicts,
+  # so every generated term round-trips; parse must still never raise.
+  defp hostile_scalar do
+    one_of([integer(), binary(), integer(-10..300)])
+  end
+
+  defp hostile_payload do
+    one_of([
+      hostile_scalar(),
+      list_of(hostile_scalar(), max_length: 3),
+      map_of(string(:alphanumeric, min_length: 1, max_length: 8), hostile_scalar(), max_length: 3)
+    ])
+  end
+
+  defp assert_tagged(result) do
+    assert match?({:ok, _}, result) or match?({:error, _}, result)
+  end
+
+  property "hostile tracker bodies never raise and stay tagged" do
+    check all(body <- binary()) do
+      assert_tagged(Tracker.parse_peer_response(body))
+    end
+  end
+
+  property "hostile tracker payloads fail closed" do
+    check all(payload <- hostile_payload()) do
+      assert_tagged(payload |> Bento.encode!() |> Tracker.parse_peer_response())
+    end
+  end
+
   test "sanitize_url redacts credentials but keeps routing info" do
     assert Tracker.sanitize_url("http://user:pass@tracker.example:8080/announce?passkey=SECRET") ==
              "http://tracker.example:8080/announce"

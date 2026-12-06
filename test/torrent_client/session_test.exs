@@ -29,6 +29,17 @@ defmodule TorrentClient.SessionTest do
       await_status: 4
     ]
 
+  defmodule FailingUdp do
+    @moduledoc false
+    @behaviour TorrentClient.UdpBehaviour
+    def open(_port, _opts), do: {:error, :eaddrinuse}
+    def send(_socket, _ip, _port, _data), do: {:error, :closed}
+    def recv(_socket, _length, _timeout), do: {:error, :timeout}
+    def close(_socket), do: :ok
+    def sockname(_socket), do: {:error, :closed}
+    def resolve(_host), do: {:error, :unresolvable}
+  end
+
   setup do
     sup = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
     name = :"session_#{:erlang.unique_integer([:positive])}"
@@ -456,6 +467,91 @@ defmodule TorrentClient.SessionTest do
 
     raw = Base.decode16!(id)
     refute Map.has_key?(:sys.get_state(session).torrents[raw], :announce_ref)
+  end
+
+  test "a DOWN for an unknown monitor is ignored", %{session: session} do
+    send(session, {:DOWN, make_ref(), self(), :normal})
+    assert is_list(Session.status(session))
+  end
+
+  test "an announce landing for an unknown ref is ignored", %{session: session} do
+    send(session, {:announced, make_ref(), []})
+    assert is_list(Session.status(session))
+  end
+
+  test "an announce landing on a dead supervisor exhausts the entry", %{tmp: tmp} do
+    {:ok, mysup} = DynamicSupervisor.start_link(strategy: :one_for_one)
+    Process.unlink(mysup)
+    on_exit(fn -> if Process.alive?(mysup), do: Supervisor.stop(mysup) end)
+
+    # The mock HTTP tier answers instantly while the dead UDP tier holds
+    # the fan-out open ~200 ms: the landing carries peers (so it reaches
+    # subtree start) but cannot resolve before the kill below.
+    session = start_session(mysup, announce_retry_backoffs: [])
+
+    {path, _info, _data} =
+      craft(tmp, "ds", 1, "http://127.0.0.1:9/announce", %{
+        "announce-list" => [["udp://127.0.0.1:9/announce", "http://127.0.0.1:9/announce"]]
+      })
+
+    base = Path.join(tmp, "ds")
+
+    log =
+      capture_log(fn ->
+        assert {:ok, id} = Session.add_torrent(path, [base_dir: base], session)
+        Process.exit(mysup, :kill)
+        assert %{status: :exhausted} = await_status(session, id, :exhausted, 25_000)
+      end)
+
+    # The error log proves the landing took the start-failure branch
+    # (an empty swarm would exhaust silently through the retry timer).
+    assert log =~ "announced subtree start failed"
+  end
+
+  test "a DHT that fails to start degrades to tracker-only discovery", %{sup: sup, tmp: tmp} do
+    dht_name = :"dhtfail_#{:erlang.unique_integer([:positive])}"
+
+    # The DHT starts with the session, so the failure warning lands
+    # before any torrent exists: capture the boot, not the add.
+    log =
+      capture_log(fn ->
+        send(
+          self(),
+          {:session,
+           start_session(sup,
+             udp: FailingUdp,
+             announce_retry_backoffs: [],
+             dht: true,
+             dht_name: dht_name
+           )}
+        )
+      end)
+
+    assert_received {:session, session}
+    assert log =~ "DHT node failed to start"
+
+    {path, _info, _data} = craft(tmp, "nd", 1, "udp://127.0.0.1:9/announce")
+    base = Path.join(tmp, "nd")
+
+    assert {:ok, id} = Session.add_torrent(path, [base_dir: base], session)
+    assert :sys.get_state(session).dht == nil
+    assert %{status: :exhausted} = await_status(session, id, :exhausted, 25_000)
+  end
+
+  test "an unreadable config file fails session boot", %{sup: sup, tmp: tmp} do
+    path = Path.join(tmp, "bad.conf")
+    File.write!(path, "not a config\n")
+    name = :"badcfg_#{:erlang.unique_integer([:positive])}"
+
+    # start_link links: trap exits so the init raise reads as a return
+    # instead of killing the test (proc_lib unlinks on failure, so no
+    # EXIT message follows).
+    Process.flag(:trap_exit, true)
+
+    assert {:error, {%RuntimeError{message: message}, _}} =
+             Session.start_link(name: name, supervisor: sup, config_path: path)
+
+    assert message =~ "invalid config"
   end
 
   # Every op settles synchronously (pause/resume/forget reply after
@@ -1167,6 +1263,32 @@ defmodule TorrentClient.SessionTest do
 
     assert %{status: :exhausted} = await_status(session, id, :exhausted, 5_000)
     assert Agent.get(counter, & &1) == 2
+  end
+
+  test "a give-up with no retries left goes terminal", %{sup: sup, tmp: tmp} do
+    {:ok, counter} = Agent.start_link(fn -> 0 end)
+    port = empty_tracker(counter)
+    session = start_session(sup, announce_retry_backoffs: [50])
+
+    {path, _info, _data} = craft(tmp, "zr", 2, "udp://127.0.0.1:#{port}/announce")
+    base = Path.join(tmp, "zr")
+
+    assert {:ok, id} =
+             Session.add_torrent(path, [base_dir: base, peers: [blackhole()]], session)
+
+    raw = Base.decode16!(id)
+    assert %{status: :downloading} = await_status(session, id, :downloading, 2_000)
+    await_subtree(session, raw)
+
+    # First give-up arms the only retry; a second give-up with the
+    # budget spent goes terminal instead of re-arming — a flapping
+    # swarm that ran out of retries must not re-announce forever. The
+    # report lands far inside the 50 ms timer, so the order is exact.
+    send(session, {:swarm_exhausted, raw, %{verified: 0, total: 2}})
+    await_armed(session, raw)
+
+    send(session, {:swarm_exhausted, raw, %{verified: 0, total: 2}})
+    assert %{status: :exhausted} = await_status(session, id, :exhausted, 5_000)
   end
 
   test "a stale retry token never re-announces", %{sup: sup, tmp: tmp} do

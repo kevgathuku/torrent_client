@@ -65,12 +65,26 @@ defmodule DhtSocketScript do
 
   defp enqueue_reply(%{respond: respond} = s, ip, port, txid, id, ih) do
     case Map.fetch(respond, ih) do
-      {:ok, values} ->
-        reply = {:ok, {ip, port, Dht.encode_response(txid, %{"id" => id, "values" => values})}}
-        %{s | inbound: s.inbound ++ [reply]}
+      {:ok, {:response, r}} ->
+        enqueue_raw(s, ip, port, Dht.encode_response(txid, Map.put_new(r, "id", id)))
 
-      :error ->
+      {:ok, {:response, r, txid_override}} ->
+        enqueue_raw(s, ip, port, Dht.encode_response(txid_override, Map.put_new(r, "id", id)))
+
+      {:ok, values} when is_list(values) ->
+        enqueue_raw(
+          s,
+          ip,
+          port,
+          Dht.encode_response(txid, %{"id" => id, "values" => values})
+        )
+
+      _ ->
         s
     end
+  end
+
+  defp enqueue_raw(s, ip, port, packet) do
+    %{s | inbound: s.inbound ++ [{:ok, {ip, port, packet}}]}
   end
 end

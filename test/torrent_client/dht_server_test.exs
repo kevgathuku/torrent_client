@@ -244,6 +244,49 @@ defmodule TorrentClient.DhtServerTest do
     assert Dht.decode_nodes(nodes) == []
   end
 
+  test "a garbage cache file boots with an empty table" do
+    scripted_fs(%{"test/cold.dat" => "not a term"})
+    {server, _pid, _script} = start_server(dht_cache_path: "test/cold.dat")
+
+    state = :sys.get_state(server)
+    assert TorrentClient.DhtTable.size(state.table) == 0
+    assert state.last_seen == %{}
+  end
+
+  test "a cache file with bad entries loads only the good ones" do
+    good = :crypto.strong_rand_bytes(20)
+
+    {:ok, cache} =
+      Bento.encode(%{
+        "nodes" => [
+          %{"id" => good, "ip" => "127.0.0.1", "port" => 9991},
+          %{"id" => good, "ip" => "not-an-ip", "port" => 9992},
+          %{"id" => "short", "ip" => "127.0.0.1", "port" => 9993},
+          "garbage"
+        ]
+      })
+
+    scripted_fs(%{"test/cold.dat" => cache})
+    {server, _pid, _script} = start_server(dht_cache_path: "test/cold.dat")
+
+    assert TorrentClient.DhtTable.size(:sys.get_state(server).table) == 1
+  end
+
+  test "a cache larger than the table loads only what fits" do
+    # A high node id keeps every low id in buckets far from our own,
+    # which fill up and reject instead of splitting forever.
+    own = :binary.copy(<<255>>, 20)
+
+    nodes =
+      for i <- 1..9, do: %{"id" => <<0::152>> <> <<i>>, "ip" => "127.0.0.1", "port" => 9_900 + i}
+
+    {:ok, cache} = Bento.encode(%{"nodes" => nodes})
+    scripted_fs(%{"test/cold.dat" => cache})
+    {server, _pid, _script} = start_server(node_id: own, dht_cache_path: "test/cold.dat")
+
+    assert TorrentClient.DhtTable.size(:sys.get_state(server).table) == 8
+  end
+
   test "ejected endpoints leave no last_seen residue" do
     {server, _pid, _script} = start_server()
     id = :crypto.strong_rand_bytes(20)

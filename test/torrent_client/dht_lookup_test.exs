@@ -88,6 +88,150 @@ defmodule TorrentClient.DhtLookupTest do
              )
   end
 
+  test "hostile response fields are ignored while good values still merge" do
+    virtual_clock()
+    ih = :crypto.strong_rand_bytes(20)
+    good = %Peer{ip_tuple: {1, 2, 3, 4}, port: 6881}
+
+    script =
+      DhtSocketScript.new(%{
+        respond: %{
+          ih =>
+            {:response,
+             %{
+               "id" => "short",
+               "nodes" => 42,
+               "values" => [Dht.encode_peers([good])]
+             }}
+        }
+      })
+
+    DhtSocketScript.attach(UdpMock, script)
+
+    # A short sender id sharpens nothing and is not learned; a
+    # non-binary node blob merges nothing — but the good values still
+    # parse, so the lookup finds the peer.
+    assert {:ok, %{peers: [^good]}} =
+             DhtLookup.lookup(ih,
+               node_id: :crypto.strong_rand_bytes(20),
+               bootstrap: [{{127, 0, 0, 1}, 9_999}],
+               table: [],
+               timeout_ms: 2_000,
+               udp: UdpMock,
+               clock: ClockMock
+             )
+  end
+
+  test "replies with a stale transaction id are ignored" do
+    virtual_clock()
+    ih = :crypto.strong_rand_bytes(20)
+    good = %Peer{ip_tuple: {1, 2, 3, 4}, port: 6881}
+
+    script =
+      DhtSocketScript.new(%{
+        respond: %{ih => {:response, %{"values" => [Dht.encode_peers([good])]}, <<9, 9>>}}
+      })
+
+    DhtSocketScript.attach(UdpMock, script)
+
+    # The reply answers a transaction nobody sent: nothing merges, the
+    # endpoint counts as unanswered once the round times out.
+    assert {:ok, %{peers: [], failed: [{{127, 0, 0, 1}, 9_999}]}} =
+             DhtLookup.lookup(ih,
+               node_id: :crypto.strong_rand_bytes(20),
+               bootstrap: [{{127, 0, 0, 1}, 9_999}],
+               table: [],
+               timeout_ms: 2_000,
+               udp: UdpMock,
+               clock: ClockMock
+             )
+  end
+
+  test "a socket failure reads as an empty result, not a crash" do
+    virtual_clock()
+    DhtSocketScript.attach(UdpMock, DhtSocketScript.new())
+    stub(UdpMock, :open, fn _port, _opts -> {:error, :emfile} end)
+    ih = :crypto.strong_rand_bytes(20)
+
+    assert {:ok, %{started_at: 0, peers: [], nodes: [], failed: []}} =
+             DhtLookup.lookup(ih,
+               node_id: :crypto.strong_rand_bytes(20),
+               bootstrap: [{{127, 0, 0, 1}, 9_999}],
+               table: [],
+               timeout_ms: 2_000,
+               udp: UdpMock,
+               clock: ClockMock
+             )
+  end
+
+  test "the crawl stops after max rounds" do
+    virtual_clock()
+    ih = :crypto.strong_rand_bytes(20)
+    fresh = {:node, :crypto.strong_rand_bytes(20), {9, 9, 9, 9}, 9_998}
+
+    script =
+      DhtSocketScript.new(%{
+        respond: %{ih => {:response, %{"nodes" => Dht.encode_nodes([fresh]), "values" => []}}}
+      })
+
+    DhtSocketScript.attach(UdpMock, script)
+
+    assert {:ok, %{peers: []}} =
+             DhtLookup.lookup(ih,
+               node_id: :crypto.strong_rand_bytes(20),
+               bootstrap: [{{127, 0, 0, 1}, 9_999}],
+               table: [],
+               timeout_ms: 60_000,
+               max_rounds: 1,
+               udp: UdpMock,
+               clock: ClockMock
+             )
+
+    # Exactly one probe went out: the second round that would have
+    # queried the learned contact never ran.
+    assert [_] = DhtSocketScript.sent(script)
+  end
+
+  test "pre-formed node tuples skip resolution" do
+    virtual_clock()
+    ih = :crypto.strong_rand_bytes(20)
+    good = %Peer{ip_tuple: {1, 2, 3, 4}, port: 6881}
+
+    script = DhtSocketScript.new(%{respond: %{ih => [Dht.encode_peers([good])]}})
+    DhtSocketScript.attach(UdpMock, script)
+
+    # resolve is stubbed to fail: a resolved bootstrap would be dropped.
+    assert {:ok, %{peers: [^good]}} =
+             DhtLookup.lookup(ih,
+               node_id: :crypto.strong_rand_bytes(20),
+               bootstrap: [{:node, :crypto.strong_rand_bytes(20), {127, 0, 0, 1}, 9_999}],
+               table: [],
+               timeout_ms: 2_000,
+               udp: UdpMock,
+               clock: ClockMock
+             )
+  end
+
+  test "garbage bootstrap entries are dropped" do
+    virtual_clock()
+    ih = :crypto.strong_rand_bytes(20)
+
+    script = DhtSocketScript.new()
+    DhtSocketScript.attach(UdpMock, script)
+
+    assert {:ok, %{peers: []}} =
+             DhtLookup.lookup(ih,
+               node_id: :crypto.strong_rand_bytes(20),
+               bootstrap: [:garbage, {9_999}, {"no.port", "x"}],
+               table: [],
+               timeout_ms: 2_000,
+               udp: UdpMock,
+               clock: ClockMock
+             )
+
+    assert [] = DhtSocketScript.sent(script)
+  end
+
   test "hostnames resolve through the socket seam" do
     virtual_clock()
     script = DhtSocketScript.new()

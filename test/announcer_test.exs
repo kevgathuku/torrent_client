@@ -31,6 +31,12 @@ defmodule TorrentClient.AnnouncerTest do
     url
   end
 
+  defmodule FailingRequests do
+    @moduledoc false
+    @behaviour TorrentClient.Requests.RequestsBehaviour
+    def get(_url), do: {:error, :econnrefused}
+  end
+
   defp stub_transport(test_pid, peers, family \\ :inet, interval \\ 0) do
     TorrentClient.UdpMock
     |> stub(:exchange, fn
@@ -114,6 +120,28 @@ defmodule TorrentClient.AnnouncerTest do
              )
 
     assert length(peers) == 5
+  end
+
+  test "a dead HTTP tracker reports the error instead of raising" do
+    # The impl swap is process-global: keep the window to one synchronous
+    # call with immediate restore, or concurrent HTTP tracker tests
+    # observe the failure impl.
+    previous = Application.get_env(:torrent_client, :requests_impl)
+    Application.put_env(:torrent_client, :requests_impl, FailingRequests)
+
+    try do
+      %{bento: bento, info_hash: info_hash} = manjaro()
+
+      assert {:error, :econnrefused} =
+               TorrentClient.Announcer.query_once("http://127.0.0.1:9/announce",
+                 bento: bento,
+                 info_hash: info_hash,
+                 peer_id: String.duplicate("p", 20),
+                 port: 6881
+               )
+    after
+      Application.put_env(:torrent_client, :requests_impl, previous)
+    end
   end
 
   test "query_once carries an explicit key on the UDP wire" do

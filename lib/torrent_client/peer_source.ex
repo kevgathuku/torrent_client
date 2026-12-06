@@ -46,23 +46,23 @@ defmodule TorrentClient.PeerSource do
       end
 
     counts = Map.new(tallies, fn {index, {count, _}} -> {index, count} end)
-    pick(download, counts, tallies, webseed, [])
+    pick(download, counts, tallies, webseed)
   end
 
-  # Rarest assignable index with a holder wins; holder-less indices are
-  # excluded and the plan is consulted again. When nothing is
+  # Rarest assignable index wins; every tally pairs a positive count
+  # with its winner and assignment only picks held indices, so the
+  # holder lookup cannot miss for consistent inputs. A missing holder
+  # falls back to webseed instead of misassigning. When nothing is
   # assignable, the lowest still-needed piece goes to webseed.
-  defp pick(download, counts, holders, webseed, excluded) do
-    zeroed = Enum.reduce(excluded, counts, &Map.put(&2, &1, 0))
-
-    case DownloadState.assign(download, zeroed) do
+  defp pick(download, counts, holders, webseed) do
+    case DownloadState.assign(download, counts) do
       {:ok, index, download} ->
         case Map.get(holders, index) do
           {_, peer} when not is_nil(peer) ->
             {:peer, peer, index, download}
 
           _ ->
-            pick(download, counts, holders, webseed, [index | excluded])
+            webseed_fallback(download, webseed)
         end
 
       {:error, _} ->
