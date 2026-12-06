@@ -78,9 +78,7 @@ defmodule TorrentClient.PieceScheduler do
   # outright: same swarm health (rarity ties), minus one handshake. A
   # strictly rarer piece still beats every connected holder.
   defp pick(download, counts, holders, webseed) do
-    tied = rarest_tied(counts)
-    hot = Enum.filter(tied, &connected_reported?(holders, &1))
-    target = if hot == [], do: counts, else: Map.take(counts, hot)
+    target = affinity_target(download, counts, holders)
 
     case DownloadState.assign(download, target) do
       {:ok, index, download} -> deliver(download, index, holders, webseed)
@@ -88,11 +86,32 @@ defmodule TorrentClient.PieceScheduler do
     end
   end
 
-  defp rarest_tied(counts) do
-    case Map.values(counts) do
-      [] -> []
-      values -> for {index, count} <- counts, count == Enum.min(values), do: index
-    end
+  # The tie-break only sees pieces the current stage can assign with a
+  # positive holder count: needed pieces normally, in-flight ones in
+  # endgame. A zero-count piece would otherwise hijack the minimum and
+  # void the tie-break, while an in-flight-only tie would make Map.take
+  # drop every needed piece — and assign would then score the dropped
+  # pieces equally (its 1_000_000 default) and pick the lowest index
+  # regardless of true rarity.
+  defp affinity_target(download, counts, holders) do
+    stage =
+      case MapSet.to_list(DownloadState.needed(download)) do
+        [] -> download |> DownloadState.outstanding() |> MapSet.to_list()
+        needed -> needed
+      end
+
+    tied =
+      stage
+      |> Enum.filter(&(Map.get(counts, &1, 0) > 0))
+      |> then(fn assignable ->
+        case Enum.map(assignable, &Map.get(counts, &1)) do
+          [] -> []
+          present -> Enum.filter(assignable, &(Map.get(counts, &1) == Enum.min(present)))
+        end
+      end)
+
+    hot = Enum.filter(tied, &connected_reported?(holders, &1))
+    if hot == [], do: counts, else: Map.take(counts, hot)
   end
 
   defp connected_reported?(holders, index) do

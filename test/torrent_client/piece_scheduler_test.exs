@@ -169,6 +169,41 @@ defmodule TorrentClient.PieceSchedulerTest do
     assert {:peer, ^a, 0, _} = PieceScheduler.select(download, peers, no_webseed(), partial)
   end
 
+  test "a zero-count piece does not block the affinity tie-break" do
+    # Piece 0 has no holder at all: it must not hijack the tie-break
+    # between the assignable pieces 1 and 2.
+    download = DownloadState.init(3)
+    hot = peer(:hot)
+    cold = peer(:cold)
+    peers = [info(cold, [1]), info(hot, [2], [], 0, true)]
+
+    assert {:peer, ^hot, 2, _} =
+             PieceScheduler.select(download, peers, no_webseed())
+  end
+
+  test "an in-flight-only connected tie does not drop needed pieces" do
+    # Piece 0 is already in flight on the connected peer; the tie-break
+    # must consider only needed pieces, so the rarest needed piece 2
+    # wins over the more common piece 1.
+    download = DownloadState.init(3)
+    {:ok, 0, download} = DownloadState.assign(download, %{0 => 1})
+    hot = peer(:hot)
+    a = peer(:a)
+    b = peer(:b)
+    c = peer(:c)
+    d = peer(:d)
+
+    peers = [
+      info(hot, [0], [], 0, true),
+      info(a, [1]),
+      info(b, [1]),
+      info(c, [1]),
+      info(d, [2])
+    ]
+
+    assert {:peer, ^d, 2, _} = PieceScheduler.select(download, peers, no_webseed())
+  end
+
   property "rarity ties break toward the connected holder" do
     check all(total <- integer(1..5)) do
       held = Enum.to_list(0..(total - 1))
