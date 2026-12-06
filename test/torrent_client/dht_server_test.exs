@@ -222,6 +222,42 @@ defmodule TorrentClient.DhtServerTest do
     assert Dht.decode_nodes(nodes) == []
   end
 
+  test "endpoints never seen alive are ejected on failure" do
+    id = :crypto.strong_rand_bytes(20)
+
+    {:ok, cache} =
+      Bento.encode(%{
+        "nodes" => [%{"id" => id, "ip" => "127.0.0.1", "port" => 9997}]
+      })
+
+    scripted_fs(%{"test/cold.dat" => cache})
+    {server, _pid, script} = start_server(dht_cache_path: "test/cold.dat")
+    # The cache gives the table a node the server never saw alive.
+    assert :sys.get_state(server).last_seen == %{}
+
+    GenServer.cast(server, {:learn, [], [{{127, 0, 0, 1}, 9997}], -1})
+    {:ok, _} = DhtServer.port(server)
+
+    assert {:response, _, %{"nodes" => nodes}} =
+             query(server, script, "find_node", %{"target" => id}) |> decode_reply()
+
+    assert Dht.decode_nodes(nodes) == []
+  end
+
+  test "ejected endpoints leave no last_seen residue" do
+    {server, _pid, _script} = start_server()
+    id = :crypto.strong_rand_bytes(20)
+    ep = {{127, 0, 0, 1}, 9996}
+
+    GenServer.cast(server, {:learn, [{:node, id, {127, 0, 0, 1}, 9996}], [], 1_000_000})
+    {:ok, _} = DhtServer.port(server)
+    assert %{^ep => _} = :sys.get_state(server).last_seen
+
+    GenServer.cast(server, {:learn, [], [ep], 2_000_000})
+    {:ok, _} = DhtServer.port(server)
+    assert :sys.get_state(server).last_seen == %{}
+  end
+
   test "supervised shutdown persists learned nodes" do
     fs = scripted_fs()
     name = :"dht_sup_#{:erlang.unique_integer([:positive])}"

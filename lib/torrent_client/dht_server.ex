@@ -111,10 +111,11 @@ defmodule TorrentClient.DhtServer do
     end
   end
 
-  # Failure reports carry the lookup's start time: an endpoint seen
-  # (learned or answered) after the lookup began is newer evidence
-  # than its silence, so only older silence ejects. Same-report
-  # learns land first, so success always wins ties.
+  # Failure reports carry the lookup's start time: drop an endpoint
+  # unless it was seen alive after the lookup began. Unseen endpoints
+  # drop too — a contact with no success evidence behind it is
+  # exactly what ejection is for. Timestamps track retained contacts
+  # only, so the map stays bounded by the table.
   @impl true
   def handle_cast({:learn, nodes, failed, started_at}, state)
       when is_list(nodes) and is_list(failed) and is_integer(started_at) do
@@ -123,17 +124,24 @@ defmodule TorrentClient.DhtServer do
     {table, last_seen} =
       Enum.reduce(nodes, {state.table, state.last_seen}, fn {:node, _id, ip, port} = node,
                                                             {table, seen} ->
-        {learn_table(table, node), Map.put(seen, {ip, port}, now)}
+        case learn_table(table, node) do
+          {:retained, table} -> {table, Map.put(seen, {ip, port}, now)}
+          {:dropped, table} -> {table, seen}
+        end
+      end)
+
+    to_drop =
+      Enum.filter(failed, fn {ip, port} ->
+        case Map.fetch(last_seen, {ip, port}) do
+          {:ok, seen} -> seen < started_at
+          :error -> true
+        end
       end)
 
     table =
-      Enum.reduce(failed, table, fn {ip, port}, table ->
-        if Map.get(last_seen, {ip, port}, -1) < started_at do
-          drop_endpoint(table, ip, port)
-        else
-          table
-        end
-      end)
+      Enum.reduce(to_drop, table, fn {ip, port}, table -> drop_endpoint(table, ip, port) end)
+
+    last_seen = Map.drop(last_seen, to_drop)
 
     state = %{
       state
@@ -226,7 +234,7 @@ defmodule TorrentClient.DhtServer do
         %{state | table: table, last_seen: Map.put(state.last_seen, {ip, port}, now)}
 
       {:full, table} ->
-        %{state | table: table, last_seen: Map.put(state.last_seen, {ip, port}, now)}
+        %{state | table: table}
     end
   end
 
@@ -289,8 +297,8 @@ defmodule TorrentClient.DhtServer do
 
   defp learn_table(table, {:node, _id, _ip, _port} = node) do
     case DhtTable.insert(table, node) do
-      {:ok, table} -> table
-      {:full, table} -> table
+      {:ok, table} -> {:retained, table}
+      {:full, table} -> {:dropped, table}
     end
   end
 end
