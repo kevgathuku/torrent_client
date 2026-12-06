@@ -5,6 +5,7 @@ defmodule CoordinatorTest do
   watchdog give-up/restart, and poison-peer exhaustion.
   """
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   import Mox
   setup :set_mox_private
@@ -16,6 +17,18 @@ defmodule CoordinatorTest do
     # while download time stands still, so stall windows are exact.
     @behaviour TorrentClient.ClockBehaviour
     def start_link(t), do: Agent.start_link(fn -> t end, name: __MODULE__)
+    def advance(by), do: Agent.update(__MODULE__, &(&1 + by))
+    @impl true
+    def monotonic_ms, do: Agent.get(__MODULE__, & &1)
+  end
+
+  defmodule RefillClock do
+    @moduledoc false
+    # Per-property frozen clock: disjoint from ManualClock so concurrent
+    # ManualClock tests cannot observe these advances, and vice versa.
+    @behaviour TorrentClient.ClockBehaviour
+    def start_link(t), do: Agent.start_link(fn -> t end, name: __MODULE__)
+    def reset(t), do: Agent.update(__MODULE__, fn _ -> t end)
     def advance(by), do: Agent.update(__MODULE__, &(&1 + by))
     @impl true
     def monotonic_ms, do: Agent.get(__MODULE__, & &1)
@@ -394,45 +407,60 @@ defmodule CoordinatorTest do
     assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 10_000
   end
 
-  test "a slow refill does not read as a stall", ctx do
-    # Frozen clock: init stamps the start, and the refill itself advances
-    # time past the watchdog budget — the post-refill stamp must cover
-    # the blocking announce, or the queued watchdog counts a stall.
-    {:ok, _} = ManualClock.start_link(1_000_000)
-    parent = self()
-    {refuse_listen, refuse_port} = listen!()
-    {hang_listen, hang_port} = listen!()
+  # Every draw exceeds the 5 s watchdog: the refill always outlasts a
+  # queued check, so each run exercises the stale-stamp scenario.
+  property "a refill of any length stamps fresh progress", ctx do
+    {:ok, _} = RefillClock.start_link(1_000_000)
 
-    spawn(fn -> refuse_loop(refuse_listen, parent, 0) end)
+    check all(advance <- integer(6_000..3_600_000), max_runs: 5) do
+      RefillClock.reset(1_000_000)
+      parent = self()
+      {refuse_listen, refuse_port} = listen!()
+      {hang_listen, hang_port} = listen!()
 
-    spawn(fn ->
-      {:ok, _sock} = :gen_tcp.accept(hang_listen, 5_000)
-      Process.sleep(:infinity)
-    end)
+      spawn(fn -> refuse_loop(refuse_listen, parent, 0) end)
 
-    poison = [%Peer{ip_tuple: {127, 0, 0, 1}, port: refuse_port}]
-    fresh = [%Peer{ip_tuple: {127, 0, 0, 1}, port: hang_port}]
+      hang_acceptor =
+        spawn(fn ->
+          {:ok, _sock} = :gen_tcp.accept(hang_listen, 5_000)
+          Process.sleep(:infinity)
+        end)
 
-    refill = fn ->
-      # The refill is a blocking announce round: time passes while it runs.
-      ManualClock.advance(120_000)
-      send(parent, :refilled)
-      fresh
+      poison = [%Peer{ip_tuple: {127, 0, 0, 1}, port: refuse_port}]
+      fresh = [%Peer{ip_tuple: {127, 0, 0, 1}, port: hang_port}]
+
+      refill = fn ->
+        # The refill is a blocking announce round: time passes while it runs.
+        RefillClock.advance(advance)
+        send(parent, :refilled)
+        fresh
+      end
+
+      sup =
+        start_sup_unlinked(
+          coord_opts(ctx,
+            peers: poison,
+            max_peer_failures: 1,
+            refill_peers: refill,
+            clock: RefillClock
+          )
+        )
+
+      try do
+        assert_receive :refilled, 10_000
+        state = await_workers(coord_pid(ctx.info_hash))
+        assert state.download.last_progress == 1_000_000 + advance
+        assert state.stall_count == 0
+      after
+        # Runs share one Registry and one info hash: release both before
+        # the next draw, or the subtree fails to start as already started.
+        # In `after` so a failed assert cannot poison later draws.
+        Supervisor.stop(sup)
+        Process.exit(hang_acceptor, :kill)
+        :gen_tcp.close(refuse_listen)
+        :gen_tcp.close(hang_listen)
+      end
     end
-
-    start_sup_unlinked(
-      coord_opts(ctx,
-        peers: poison,
-        max_peer_failures: 1,
-        refill_peers: refill,
-        clock: ManualClock
-      )
-    )
-
-    assert_receive :refilled, 10_000
-    state = await_workers(coord_pid(ctx.info_hash))
-    assert state.download.last_progress == 1_120_000
-    assert state.stall_count == 0
   end
 
   test "refill with only known peers still gives up exhausted", ctx do

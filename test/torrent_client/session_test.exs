@@ -6,6 +6,7 @@ defmodule TorrentClient.SessionTest do
   Seeds and torrent crafting live in `TorrentSeeds`.
   """
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   import ExUnit.CaptureLog
   import Mox
@@ -455,6 +456,116 @@ defmodule TorrentClient.SessionTest do
 
     raw = Base.decode16!(id)
     refute Map.has_key?(:sys.get_state(session).torrents[raw], :announce_ref)
+  end
+
+  # Every op settles synchronously (pause/resume/forget reply after
+  # applying), so the invariant below holds on every observation with
+  # no sleeps: announcements landing concurrently only move the entry
+  # between consistent states, never through an inconsistent one.
+  property "announce refs always resolve against pending announces", %{sup: sup, tmp: tmp} do
+    check all(
+            ops <- list_of(member_of([:pause, :resume]), min_length: 1, max_length: 6),
+            max_runs: 8
+          ) do
+      name = "ops_#{:erlang.unique_integer([:positive])}"
+      # Dead-port UDP announces cannot resolve inside the 200 ms fan-out
+      # budget, so back-to-back ops interleave with in-flight announces —
+      # the stale-landing shape, on every random sequence.
+      session = start_session(sup, announce_retry_backoffs: [100])
+      {path, _info, _data} = craft(tmp, name, 1, "udp://127.0.0.1:9/announce")
+
+      {:ok, id} = Session.add_torrent(path, [base_dir: Path.join(tmp, name)], session)
+      assert_announce_refs_resolve(session)
+
+      Enum.each(ops, fn
+        :pause -> Session.pause(id, session)
+        :resume -> Session.resume(id, session)
+      end)
+
+      assert_announce_refs_resolve(session)
+    end
+  end
+
+  property "every announce carries the entry's stable key", %{sup: sup, tmp: tmp} do
+    check all(
+            ops <- list_of(member_of([:pause, :resume]), min_length: 1, max_length: 4),
+            max_runs: 8
+          ) do
+      test = self()
+      name = "key_#{:erlang.unique_integer([:positive])}"
+      # No retries: the mailbox holds exactly the announces this run
+      # caused, so draining proves every one of them, not a stale one.
+      session = start_session(sup, announce_retry_backoffs: [])
+      track_port = start_tracker(test)
+      {path, _info, _data} = craft(tmp, name, 1, "udp://127.0.0.1:#{track_port}/announce")
+
+      {:ok, id} = Session.add_torrent(path, [base_dir: Path.join(tmp, name)], session)
+      raw = Base.decode16!(id)
+
+      Enum.each(ops, fn
+        :pause -> Session.pause(id, session)
+        :resume -> Session.resume(id, session)
+      end)
+
+      # Quiescence is status-independent: no pending announce and no
+      # stored ref means every announce this run caused has fully
+      # landed — and each one's key message precedes its landing.
+      await_announces_settled(session, raw)
+
+      %{torrents: %{^raw => %{key: key}}} = :sys.get_state(session)
+      keys = drain_announce_keys()
+      assert keys != []
+      assert Enum.all?(keys, &(&1 == key))
+    end
+  end
+
+  # No announce in flight and none stored: every announce so far has
+  # landed, so its tracker-side effects (key messages) all happened.
+  defp await_announces_settled(session, raw, deadline \\ nil) do
+    deadline = deadline || System.monotonic_time(:millisecond) + 25_000
+
+    settled? =
+      case :sys.get_state(session) do
+        %{torrents: %{^raw => entry}, pending: pending} ->
+          pending == %{} and not Map.has_key?(entry, :announce_ref)
+
+        _ ->
+          false
+      end
+
+    cond do
+      settled? ->
+        :ok
+
+      System.monotonic_time(:millisecond) > deadline ->
+        raise "announces never settled"
+
+      true ->
+        Process.sleep(20) && await_announces_settled(session, raw, deadline)
+    end
+  end
+
+  # A stored announce ref must name a live pending announce: the ref
+  # and the pending entry are written and cleared together.
+  defp assert_announce_refs_resolve(session) do
+    %{torrents: torrents, pending: pending} = :sys.get_state(session)
+
+    Enum.each(torrents, fn {_raw, entry} ->
+      case Map.fetch(entry, :announce_ref) do
+        {:ok, ref} -> assert Map.has_key?(pending, ref)
+        :error -> :ok
+      end
+    end)
+  end
+
+  # Every announce key sent so far, oldest first; the caller establishes
+  # completion first, so a quiet mailbox means drained, not slow.
+  defp drain_announce_keys(acc \\ []) do
+    receive do
+      {:announce_key, k} -> drain_announce_keys([k | acc])
+    after
+      100 -> Enum.reverse(acc)
+    end
   end
 
   test "lifecycle transitions are logged", %{session: session, tmp: tmp} do

@@ -1,5 +1,6 @@
 defmodule TrackerTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   import Mox
 
@@ -33,6 +34,26 @@ defmodule TrackerTest do
   test "returns mock client when in test env" do
     assert Application.get_env(:torrent_client, :requests_impl) ==
              TorrentClient.Requests.RequestsMock
+  end
+
+  # Path-embedded secrets are a known limit: some trackers put the key
+  # in the path, and redacting the path would destroy the routing info
+  # the log line exists to carry. Only userinfo and query are secrets.
+  property "sanitize_url never leaks userinfo or query secrets" do
+    check all(
+            user <- string(:alphanumeric, min_length: 1, max_length: 12),
+            pass <- string(:alphanumeric, min_length: 8, max_length: 16),
+            secret <- string(:alphanumeric, min_length: 16, max_length: 32),
+            scheme <- member_of(["http", "udp"]),
+            port <- integer(1..65_535)
+          ) do
+      url = "#{scheme}://#{user}:#{pass}@tracker.example:#{port}/announce?passkey=#{secret}"
+      out = Tracker.sanitize_url(url)
+
+      assert %URI{userinfo: nil, query: nil, host: "tracker.example"} = URI.parse(out)
+      refute String.contains?(out, secret)
+      refute String.contains?(out, pass)
+    end
   end
 
   test "sanitize_url redacts credentials but keeps routing info" do

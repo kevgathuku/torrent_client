@@ -231,6 +231,8 @@ defmodule TorrentClient.DhtServer do
     %{state | table: table, last_seen: seen}
   end
 
+  defp learn(state, _id, _ip, _port), do: state
+
   # Learning timestamps only retained contacts: our own id never enters
   # the table, a rebind displaces the old endpoint (whose timestamp drops
   # alongside), and full-bucket rejects record nothing. So last_seen keys
@@ -256,8 +258,6 @@ defmodule TorrentClient.DhtServer do
         {table, seen}
     end
   end
-
-  defp learn(state, _id, _ip, _port), do: state
 
   # Throttled writes: a lookup can learn dozens of nodes at once.
   defp maybe_save(%{cache_path: nil} = state), do: state
