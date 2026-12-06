@@ -180,6 +180,20 @@ defmodule TorrentClient.UtpSocket do
     end
   end
 
+  # Zero-count poll: report buffered bytes if any, else closed/timeout,
+  # without ever waiting — the peer worker's idle poll relies on it.
+  def handle_call({:recv, 0, _timeout}, _from, %{recv_app: <<>>} = state) do
+    if eof_drained?(state) or state.status == :closed do
+      {:reply, {:error, :closed}, state}
+    else
+      {:reply, {:error, :timeout}, state}
+    end
+  end
+
+  def handle_call({:recv, 0, _timeout}, _from, state) do
+    {:reply, {:ok, state.recv_app}, %{state | recv_app: <<>>}}
+  end
+
   def handle_call({:recv, count, timeout}, from, state) do
     cond do
       byte_size(state.recv_app) >= count ->

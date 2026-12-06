@@ -281,17 +281,8 @@ defmodule TorrentClient.Coordinator do
     {:noreply, try_assign(state)}
   end
 
-  # Block reports arrive per 16 KiB block per peer: stamping the clock
-  # each time is pure overhead, so the stall budget refreshes at most
-  # once a second while the stall counter still resets per block.
   def handle_info({:block_progress, _index}, state) do
-    now = state.clock.monotonic_ms()
-
-    if now - (state.download.last_progress || 0) < 1_000 do
-      {:noreply, %{state | stall_count: 0}}
-    else
-      {:noreply, note_progress(state)}
-    end
+    {:noreply, note_progress(state)}
   end
 
   # The worker acknowledges the reuse before serving: until the ack
@@ -376,9 +367,12 @@ defmodule TorrentClient.Coordinator do
         # Verified :normal exits were already emitted on the completion
         # report (final pieces never produce a DOWN — the coordinator
         # stops in finish/2 first). Only failures emit here. A pre-ack
-        # death is the idle-timeout race, not a failure.
+        # death loses nothing but the assignment: no worker ever served
+        # the piece, so release it back to needed (unless an endgame
+        # duplicate still holds it) and try again instead of stranding
+        # it in-flight with nobody serving it.
         if reason == :normal and entry[:accepted] == false do
-          {:noreply, state}
+          state |> release_unacked(index) |> finish_or_exhaust()
         else
           state |> resolve_down(peer, index, reason, assigned_at) |> finish_or_exhaust()
         end
@@ -719,6 +713,16 @@ defmodule TorrentClient.Coordinator do
 
   defp piece_length(info) do
     Map.get(info, :"piece length") || Map.get(info, "piece length")
+  end
+
+  # An assigned-but-unacknowledged piece has no worker serving it: hand
+  # it back unless a busy endgame duplicate still does.
+  defp release_unacked(state, index) do
+    if Enum.any?(state.workers, fn {_pid, worker} -> worker.index == index end) do
+      state
+    else
+      %{state | download: DownloadState.requeue(state.download, index)}
+    end
   end
 
   defp resolve_down(state, peer, index, reason, assigned_at) do

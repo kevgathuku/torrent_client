@@ -30,13 +30,28 @@ defmodule TorrentClient.PieceSchedulerTest do
 
   defp no_webseed, do: %{available: false, skipped: MapSet.new()}
 
-  test "a connected holder beats an unconnected holder of a rarer piece" do
-    download = DownloadState.init(3)
+  test "a connected holder wins ties but rarest-first still rules" do
+    # hot holds only piece 1 while cold holds only piece 0: counts tie,
+    # so the connected peer breaks the tie. Flip cold to [0, 1] and the
+    # rarer piece 0 wins on the unconnected peer instead — affinity
+    # never overrules rarity.
+    download = DownloadState.init(2)
     hot = peer(:hot)
     cold = peer(:cold)
-    peers = [info(cold, [2]), info(hot, [0, 1], [], 0, true)]
 
-    assert {:peer, ^hot, 0, _} = PieceScheduler.select(download, peers, no_webseed())
+    assert {:peer, ^hot, 1, _} =
+             PieceScheduler.select(
+               download,
+               [info(cold, [0]), info(hot, [1], [], 0, true)],
+               no_webseed()
+             )
+
+    assert {:peer, ^cold, 0, _} =
+             PieceScheduler.select(
+               DownloadState.init(2),
+               [info(cold, [0, 1]), info(hot, [1], [], 0, true)],
+               no_webseed()
+             )
   end
 
   test "reported still beats optimistic within the same connection class" do

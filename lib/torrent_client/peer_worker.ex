@@ -156,6 +156,8 @@ defmodule TorrentClient.PeerWorker do
       idle_timeout: Keyword.get(opts, :idle_timeout, @idle_timeout),
       idle_since: nil,
       idle_buf: <<>>,
+      idle_gen: 0,
+      stale: MapSet.new(),
       socket: nil,
       deadline_at: nil,
       served_at: nil,
@@ -201,11 +203,12 @@ defmodule TorrentClient.PeerWorker do
             inflight: [],
             received: %{},
             progress_since: 0,
+            pipeline: %{state.pipeline | received_count: 0},
             served_at: now,
             deadline_at: now + state.piece_timeout,
             last_send_at: now,
             idle_since: nil,
-            idle_buf: <<>>
+            idle_gen: state.idle_gen + 1
         })
 
       {:error, _} ->
@@ -224,8 +227,10 @@ defmodule TorrentClient.PeerWorker do
 
   # Idle connections still read: a Have arriving mid-idle updates
   # availability (clearing misses) instead of rotting in TCP buffers.
-  # Stale polls (assignment landed first) are ignored.
-  def handle_info(:idle_poll, %{piece_index: nil} = state) do
+  # The generation kills duplicate poll chains: only the latest idle
+  # period reschedules, so rapid complete/assign cycles cannot stack
+  # one poll loop per piece.
+  def handle_info({:idle_poll, gen}, %{piece_index: nil, idle_gen: gen} = state) do
     if state.clock.monotonic_ms() - state.idle_since >= state.idle_timeout do
       {:stop, :normal, state}
     else
@@ -236,7 +241,7 @@ defmodule TorrentClient.PeerWorker do
     end
   end
 
-  def handle_info(:idle_poll, state) do
+  def handle_info({:idle_poll, _gen}, state) do
     {:noreply, state}
   end
 
@@ -259,7 +264,7 @@ defmodule TorrentClient.PeerWorker do
   defp monitor_report(pid) when is_pid(pid), do: Process.monitor(pid)
 
   defp schedule_idle_poll(state) do
-    Process.send_after(self(), :idle_poll, @idle_poll_ms)
+    Process.send_after(self(), {:idle_poll, state.idle_gen}, @idle_poll_ms)
     state
   end
 
@@ -619,10 +624,16 @@ defmodule TorrentClient.PeerWorker do
   end
 
   # The connection outlives the piece: keep bitfield, pipeline EWMA,
-  # and choke posture, drop per-piece assembly, and poll posture
+  # choke posture, and any buffered-but-unparsed wire bytes (a poll may
+  # have read half a frame), drop per-piece assembly, and poll posture
   # messages while idle so Haves never go stale. The poll re-arms
   # itself; the deadline closes connections the swarm abandoned.
+  # Stale answers from timed-out requests stay remembered only for the
+  # piece just finished: anything older can never arrive this late on
+  # an ordered stream, so it would leak one entry per timed-out block.
   defp become_idle(state) do
+    finished = state.piece_index
+
     state = %{
       state
       | piece_index: nil,
@@ -632,10 +643,23 @@ defmodule TorrentClient.PeerWorker do
         received: %{},
         deadline_at: nil,
         idle_since: state.clock.monotonic_ms(),
-        idle_buf: <<>>
+        idle_gen: state.idle_gen + 1,
+        stale: MapSet.filter(state.stale, fn {index, _begin, _length} -> index == finished end)
     }
 
     {:noreply, schedule_idle_poll(state)}
+  end
+
+  # Cleared requests may still be answered: their late responses arrive
+  # as duplicates, so remember them for the stale check instead of
+  # treating them as protocol errors when they land on a later piece.
+  defp drop_inflight(%{inflight: []} = state), do: state
+
+  defp drop_inflight(state) do
+    keys =
+      MapSet.new(state.inflight, fn {begin, length} -> {state.piece_index, begin, length} end)
+
+    %{state | inflight: [], stale: MapSet.union(state.stale, keys)}
   end
 
   # Give up with the missing set published: the report lets the coordinator
@@ -723,7 +747,7 @@ defmodule TorrentClient.PeerWorker do
             # unanswered batch for re-request, and keep serving. Poison
             # peers (zero bytes) trip the first-byte deadline instead.
             pipeline = PeerPipeline.note_timeout(state.pipeline)
-            serve(%{state | pipeline: pipeline, inflight: []})
+            serve(drop_inflight(%{state | pipeline: pipeline}))
         end
 
       {:error, reason} ->
@@ -753,8 +777,8 @@ defmodule TorrentClient.PeerWorker do
         # connection. The same transition gates fresh patience, so
         # unchoke spam cannot stall the deadline forever.
         transitioned = match?(%Unchoke{}, message) and state.peer_state.peer_choking
-        inflight = if transitioned, do: [], else: state.inflight
-        state = %{state | peer_state: peer_state, inflight: inflight}
+        state = %{state | peer_state: peer_state}
+        state = if transitioned, do: drop_inflight(state), else: state
         state = if transitioned, do: fresh_window(state), else: state
         report_availability(state, message)
         serve(state)
@@ -783,32 +807,43 @@ defmodule TorrentClient.PeerWorker do
   # block would poison the assembly and hang the worker on a sum that can
   # never complete, so anything off-plan is a protocol error stop.
   defp handle_piece(state, %Piece{index: index, begin: begin, block: block}) do
-    if index == state.piece_index and
-         List.keyfind(state.blocks, begin, 0) == {begin, byte_size(block)} and
-         Torrent.validate_block(state.info, index, begin, block) == :ok do
-      now = state.clock.monotonic_ms()
+    cond do
+      index == state.piece_index and
+        List.keyfind(state.blocks, begin, 0) == {begin, byte_size(block)} and
+          Torrent.validate_block(state.info, index, begin, block) == :ok ->
+        now = state.clock.monotonic_ms()
 
-      pipeline = PeerPipeline.note_received(state.pipeline, state.last_send_at, now)
-      since = state.progress_since + 1
+        pipeline = PeerPipeline.note_received(state.pipeline, state.last_send_at, now)
+        since = state.progress_since + 1
 
-      state = %{
-        state
-        | received: Map.put(state.received, begin, block),
-          pipeline: pipeline,
-          progress_since: since
-      }
+        state = %{
+          state
+          | received: Map.put(state.received, begin, block),
+            pipeline: pipeline,
+            progress_since: since
+        }
 
-      if since == 1 or rem(since, @progress_every) == 0 do
-        report(state, {:block_progress, index})
-      end
+        if since == 1 or rem(since, @progress_every) == 0 do
+          report(state, {:block_progress, index})
+        end
 
-      serve(%{state | inflight: List.keydelete(state.inflight, begin, 0)})
-    else
-      Logger.debug(
-        "Unexpected piece #{index}@#{begin}+#{byte_size(block)} for piece #{state.piece_index}"
-      )
+        serve(%{state | inflight: List.keydelete(state.inflight, begin, 0)})
 
-      {:stop, :unexpected_piece, state}
+      MapSet.member?(state.stale, {index, begin, byte_size(block)}) and
+          Torrent.validate_block(state.info, index, begin, block) == :ok ->
+        # Late answer to a timed-out request: requested once, answered
+        # twice, the second copy landing after the piece moved on.
+        # Consume it so the stream stays framed, without credit.
+        Logger.debug("Dropping late duplicate #{index}@#{begin}")
+        stale = MapSet.delete(state.stale, {index, begin, byte_size(block)})
+        serve(%{state | stale: stale})
+
+      true ->
+        Logger.debug(
+          "Unexpected piece #{index}@#{begin}+#{byte_size(block)} for piece #{state.piece_index}"
+        )
+
+        {:stop, :unexpected_piece, state}
     end
   end
 
@@ -887,12 +922,30 @@ defmodule TorrentClient.PeerWorker do
     end
   end
 
+  # Buffered idle bytes are plaintext already (decrypted on poll); fresh
+  # socket bytes still travel the stream. Exact framing holds either way,
+  # and nothing buffered is ever decrypted twice.
+  defp recv_exact(%{idle_buf: buf} = state, count, _timeout) when byte_size(buf) >= count do
+    {data, rest} = :erlang.split_binary(buf, count)
+    {:ok, data, %{state | idle_buf: rest}}
+  end
+
   defp recv_exact(state, count, timeout) do
-    case state.sock.recv(state.socket, count, timeout) do
-      {:ok, data} -> decrypt(data, state)
-      {:error, :timeout} -> {:error, :peer_timeout}
-      {:error, :closed} -> {:error, :peer_closed}
-      {:error, reason} -> {:error, reason}
+    need = count - byte_size(state.idle_buf)
+
+    case state.sock.recv(state.socket, need, timeout) do
+      {:ok, fresh} ->
+        {:ok, plain, state} = decrypt(fresh, state)
+        {:ok, state.idle_buf <> plain, %{state | idle_buf: <<>>}}
+
+      {:error, :timeout} ->
+        {:error, :peer_timeout}
+
+      {:error, :closed} ->
+        {:error, :peer_closed}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 

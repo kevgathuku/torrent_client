@@ -39,7 +39,7 @@ defmodule TorrentClient.PieceScheduler do
         {index, tally(peers, index, webseed)}
       end
 
-    counts = Map.new(tallies, fn {index, {count, _}} -> {index, count} end)
+    counts = Map.new(tallies, fn {index, {count, _, _}} -> {index, count} end)
 
     case strict_index(download, tallies, partial) do
       nil ->
@@ -64,7 +64,7 @@ defmodule TorrentClient.PieceScheduler do
       for index <- MapSet.to_list(needed),
           blocks = Map.get(partial, index),
           is_list(blocks),
-          {count, peer} = Map.get(tallies, index, {0, nil}),
+          {count, peer, _rank} = Map.get(tallies, index, {0, nil, nil}),
           count > 0 and not is_nil(peer),
           do: {length(blocks), index}
 
@@ -74,16 +74,34 @@ defmodule TorrentClient.PieceScheduler do
     end
   end
 
+  # Among equally rare pieces, one with a connected reported holder wins
+  # outright: same swarm health (rarity ties), minus one handshake. A
+  # strictly rarer piece still beats every connected holder.
   defp pick(download, counts, holders, webseed) do
-    case DownloadState.assign(download, counts) do
+    tied = rarest_tied(counts)
+    hot = Enum.filter(tied, &connected_reported?(holders, &1))
+    target = if hot == [], do: counts, else: Map.take(counts, hot)
+
+    case DownloadState.assign(download, target) do
       {:ok, index, download} -> deliver(download, index, holders, webseed)
       {:error, _} -> webseed_fallback(download, webseed)
     end
   end
 
+  defp rarest_tied(counts) do
+    case Map.values(counts) do
+      [] -> []
+      values -> for {index, count} <- counts, count == Enum.min(values), do: index
+    end
+  end
+
+  defp connected_reported?(holders, index) do
+    match?({_, _, {0, 0}}, Map.get(holders, index))
+  end
+
   defp deliver(download, index, holders, webseed) do
     case Map.get(holders, index) do
-      {_, peer} when not is_nil(peer) ->
+      {_, peer, _} when not is_nil(peer) ->
         {:peer, peer, index, download}
 
       _ ->
@@ -118,10 +136,7 @@ defmodule TorrentClient.PieceScheduler do
   # class. Demoted peers (failed without reporting while a webseed could
   # serve) read as unable.
   defp tally(peers, index, webseed) do
-    {count, best, _rank} =
-      Enum.reduce(peers, {0, nil, nil}, &tally_peer(&1, &2, index, webseed))
-
-    {count, best}
+    Enum.reduce(peers, {0, nil, nil}, &tally_peer(&1, &2, index, webseed))
   end
 
   defp tally_peer(peer, {count, best, rank}, index, webseed) do

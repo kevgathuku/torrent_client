@@ -973,6 +973,67 @@ defmodule CoordinatorTest do
     end
   end
 
+  test "pre-ack worker death requeues instead of stranding the piece", ctx do
+    # The race, staged deterministically: reuse sends :assign_piece to an
+    # idle worker that dies before acknowledging. The piece must return
+    # to needed and retry — not sit reserved in-flight with nobody
+    # serving it. A refused port keeps every dial failing fast, so the
+    # retry loop reaches exhaustion instead of hanging forever.
+    {:ok, closed} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+    {:ok, port} = :inet.port(closed)
+    :gen_tcp.close(closed)
+
+    peers = [%Peer{ip_tuple: {127, 0, 0, 1}, port: port}]
+    [peer] = peers
+
+    start_sup_unlinked(
+      coord_opts(ctx,
+        peers: peers,
+        verified: [0],
+        max_peer_failures: 5,
+        watchdog_timeout: 60_000
+      )
+    )
+
+    pid = coord_pid(ctx.info_hash)
+
+    # Freeze the retry loop, drop the init worker's assignment, and
+    # install a provisional (unacknowledged) reuse the test then kills.
+    :sys.suspend(pid)
+
+    # A plain :normal exit signal is ignored by non-trapping processes,
+    # so the victim exits by returning instead: the monitor then
+    # reports :normal, exercising exactly the pre-ack branch.
+    victim =
+      spawn(fn ->
+        receive do
+          :go -> :ok
+        end
+      end)
+
+    :sys.replace_state(pid, fn state ->
+      ref = Process.monitor(victim)
+
+      entry = %{
+        peer: peer,
+        index: 1,
+        ref: ref,
+        accepted: false,
+        assigned_at: state.clock.monotonic_ms()
+      }
+
+      %{state | workers: %{victim => entry}, failures: %{}}
+    end)
+
+    :sys.resume(pid)
+    send(victim, :go)
+
+    # Retries fail fast, the peer is skipped, and the swarm exhausts —
+    # proof the piece was released back to needed instead of stranded.
+    assert_receive {:swarm_exhausted, info_hash, _progress}, 15_000
+    assert info_hash == ctx.info_hash
+  end
+
   test "peer lacking a piece is recorded missing and the piece reroutes", ctx do
     parent = self()
     {listen1, port1} = listen!()
