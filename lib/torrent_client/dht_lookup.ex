@@ -224,9 +224,8 @@ defmodule TorrentClient.DhtLookup do
 
     case Dht.decode_peers(:erlang.iolist_to_binary(binaries)) do
       {:ok, found} ->
-        Enum.reduce(Peer.filter_usable(found), peers, fn peer, acc ->
-          if peer in acc, do: acc, else: [peer | acc]
-        end)
+        new = Enum.uniq(Peer.filter_usable(found)) -- peers
+        peers ++ new
 
       {:error, _} ->
         peers
