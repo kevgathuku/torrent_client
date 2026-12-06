@@ -29,6 +29,7 @@ in `.agents/skills/` and are not tracked here.)
 - Multi-torrent session plus CLI: `mix torrent download` runs the whole pipeline (parse, layout, announce, download with resume) and many torrents run concurrently; `mix torrent` also offers parse, status, pause, resume, forget (drop from the session, keep files), and remove (prompt-first data deletion with completeness-aware defaults, `--yes`, `--dry-run`). Restarts resume from per-torrent `.resume` files without re-downloading verified pieces; addressing is exact id, unique prefix, or torrent path; the session picks its listen port at startup (explicit, config file, or free OS pick with occupied-port fallback).
 
 ### Fixed
+- Resume claims are re-hashed against disk on startup: pieces whose bytes don't match their hashes drop back to needed and re-download instead of shipping a corrupt "complete".
 
 - Crash-restarted downloads keep the pieces they already published: the coordinator reseeds its verified set from the torrent's `.resume` file instead of the stale start opts, and give-up reports carry verified/total so `Session.status/1` and `mix torrent status` show the progress that survived. In-flight block loss (kog.33) is unchanged.
 - A torrent whose supervisor keeps dying no longer slips out of session control: the session monitors every subtree, restarts a crashed one from resume state, and marks it exhausted after 3 restarts — so pause/forget always stop the live subtree and a crash loop ends in a terminal entry instead of spinning silently.

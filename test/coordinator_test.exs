@@ -292,6 +292,7 @@ defmodule CoordinatorTest do
 
   test "empty peer list stops exhausted immediately", ctx do
     Process.flag(:trap_exit, true)
+    :ok = Disk.write_piece(ctx.base, ctx.info, 0, Enum.at(ctx.data, 0))
 
     assert {:error, _} =
              TorrentSupervisor.start_link(coord_opts(ctx, peers: [], verified: [0]))
@@ -335,9 +336,51 @@ defmodule CoordinatorTest do
   end
 
   test "fully seeded resume reports completion without any peer", ctx do
+    # Bytes must actually be on disk: verify-on-resume drops claimed
+    # pieces whose bytes don't hash, so zeros would exhaust instead.
+    for {bytes, index} <- Enum.with_index(ctx.data) do
+      :ok = Disk.write_piece(ctx.base, ctx.info, index, bytes)
+    end
+
     start_sup_unlinked(coord_opts(ctx, peers: [], verified: [0, 1]))
     assert_receive {:torrent_complete, info_hash}, 5_000
     assert info_hash == ctx.info_hash
+  end
+
+  test "resume claims failing disk verify are re-downloaded, not trusted", ctx do
+    # Regression (mint ISO): the file holds zeros for piece 0 and real
+    # bytes for piece 1 while the resume claims both. Init must keep 1,
+    # drop 0, and exhaust with no peers — never report complete.
+    :ok = Disk.write_piece(ctx.base, ctx.info, 1, Enum.at(ctx.data, 1))
+    Process.flag(:trap_exit, true)
+
+    assert {:error, _} =
+             TorrentSupervisor.start_link(coord_opts(ctx, peers: [], verified: [0, 1]))
+
+    assert_receive {:swarm_exhausted, info_hash, %{verified: 1, total: 2}}, 5_000
+    assert info_hash == ctx.info_hash
+    Process.flag(:trap_exit, false)
+  end
+
+  test "a resume file claiming bad bytes drops them on load", ctx do
+    :ok = Disk.write_piece(ctx.base, ctx.info, 1, Enum.at(ctx.data, 1))
+
+    {:ok, bytes} =
+      Disk.encode_resume(%{
+        info_hash: ctx.info_hash,
+        verified: [0, 1],
+        total: 2,
+        piece_length: ctx.info[:"piece length"]
+      })
+
+    :ok = Disk.write(Disk.resume_path(ctx.base), bytes)
+    Process.flag(:trap_exit, true)
+
+    assert {:error, _} = TorrentSupervisor.start_link(coord_opts(ctx, peers: []))
+
+    assert_receive {:swarm_exhausted, info_hash, %{verified: 1, total: 2}}, 5_000
+    assert info_hash == ctx.info_hash
+    Process.flag(:trap_exit, false)
   end
 
   test "crash restart keeps the published verified set", ctx do
@@ -356,6 +399,9 @@ defmodule CoordinatorTest do
     pid = coord_pid(ctx.info_hash)
 
     # First incarnation verifies piece 0 and publishes it before dying.
+    # The bytes must actually land: completions only publish, and the
+    # restart re-hashes resume claims against disk.
+    :ok = Disk.write_piece(ctx.base, ctx.info, 0, Enum.at(ctx.data, 0))
     send(pid, {:piece_complete, self(), 0})
     assert %{download: %{verified: verified}} = :sys.get_state(pid)
     assert MapSet.member?(verified, 0)
@@ -374,6 +420,7 @@ defmodule CoordinatorTest do
     assert [{_, %{index: 1}}] = Map.to_list(state.workers)
 
     # The next save keeps piece 0 instead of regressing the file.
+    :ok = Disk.write_piece(ctx.base, ctx.info, 1, Enum.at(ctx.data, 1))
     send(restarted, {:piece_complete, self(), 1})
     assert_receive {:torrent_complete, _}, 5_000
     assert {:ok, %{verified: [0, 1]}} = read_resume(ctx.base)
