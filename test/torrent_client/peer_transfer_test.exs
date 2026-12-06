@@ -270,4 +270,10 @@ defmodule TorrentClient.PeerTransferTest do
 
     assert {:recv, 1_000} = List.last(actions)
   end
+
+  test "unknown events are the worker's business: no state change, no actions" do
+    {transfer, _} = assign(init(), 0, @block)
+
+    assert {^transfer, []} = PeerTransfer.handle(transfer, {:bogus}, view())
+  end
 end

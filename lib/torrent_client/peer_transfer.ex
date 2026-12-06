@@ -16,6 +16,8 @@ defmodule TorrentClient.PeerTransfer do
     * `{:piece, index, begin, block}` - a block arrived off the wire
     * `{:timeout}` - the receive timed out
     * `{:tick}` - the idle/deadline poll
+    * `{:serving}` - serving started: stamp the window, then poll
+    * `{:give_up}` - a mid-frame timeout: publish missing and stop
     * `{:unchoked}` - a choke to unchoke transition
     * `{:reject, index, begin, length}` - BEP-6 reject
     * `{:cancel, index}` - the coordinator cancelled the piece
