@@ -5,9 +5,11 @@ defmodule TorrentClient.PieceScheduler do
   work, fewest remaining first — timeout retries re-fetch from scratch,
   so they rank first for prompt retry rather than retained progress),
   then rarest-first, then endgame duplication, with webseed as last
-  resort. Rarity still rules within a stage: a strictly rarer piece beats
-  every connected holder, and affinity breaks ties among equally rare
-  pieces only (no new handshake). Reported holders beat optimistic
+  resort. Rarity still rules the rarest-first stage: a strictly rarer
+  piece beats every connected holder, and affinity breaks ties among
+  equally rare pieces only (no new handshake). The partial-progress
+  stage instead ranks by fewest remaining blocks. Reported holders beat
+  optimistic
   unknowns, ties go to caller order then lowest index. This supersedes
   the legacy rarest-first seam: unconnected inputs with no partial
   progress behave exactly as it did.
@@ -58,8 +60,9 @@ defmodule TorrentClient.PieceScheduler do
 
   # Strict priority: a started piece with known-remaining blocks beats
   # any unstarted piece, fewest remaining first. Timeout reports publish
-  # the missing blocks, so the closest-to-done piece wins instead of
-  # stranding partial progress while rarest-first starts fresh work.
+  # the missing blocks, so the closest-to-done piece retries first
+  # rather than starving behind rarer pieces (the replacement
+  # re-fetches from scratch — prompt retry, not retained progress).
   defp strict_index(download, tallies, partial) do
     needed = DownloadState.needed(download)
 

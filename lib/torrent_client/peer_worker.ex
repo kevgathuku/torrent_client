@@ -156,6 +156,7 @@ defmodule TorrentClient.PeerWorker do
       pipeline: PeerPipeline.init(Keyword.get(opts, :max_inflight, @max_inflight)),
       progress_since: 0,
       last_progress_at: 0,
+      progress_gap: Keyword.get(opts, :progress_gap_ms, @progress_gap_ms),
       finished: [],
       report_to: Keyword.get(opts, :report_to, nil),
       report_ref: monitor_report(Keyword.get(opts, :report_to, nil)),
@@ -302,28 +303,33 @@ defmodule TorrentClient.PeerWorker do
   defp consume_idle(%{idle_buf: buf} = state) do
     <<frame_len::32-big, _::binary>> = buf
 
-    cond do
-      frame_len == 0 ->
-        <<_::32, rest::binary>> = buf
-        consume_idle(%{state | idle_buf: rest})
+    # A declared length beyond anything this torrent can carry is a
+    # memory-exhaustion probe — checked before the completeness
+    # branch so a complete oversize frame can't slip through to the
+    # decoder and be retained either.
+    if frame_len > max_frame_len(state) do
+      {:stop, :oversize_frame, state}
+    else
+      consume_sized(state, buf, frame_len)
+    end
+  end
 
-      byte_size(buf) < 4 + frame_len ->
-        # A declared length beyond anything this torrent can carry is a
-        # memory-exhaustion probe: drop the connection instead of
-        # retaining the dribble.
-        if frame_len > max_frame_len(state) do
-          {:stop, :oversize_frame, state}
-        else
-          {:continue, state}
-        end
+  defp consume_sized(state, buf, 0) do
+    <<_::32, rest::binary>> = buf
+    consume_idle(%{state | idle_buf: rest})
+  end
 
-      true ->
-        {frame, rest} = :erlang.split_binary(buf, 4 + frame_len)
+  defp consume_sized(%{idle_buf: buf} = state, _buf, frame_len)
+       when byte_size(buf) < 4 + frame_len do
+    {:continue, state}
+  end
 
-        case PeerMessage.decode(frame) do
-          {:ok, message, _} -> idle_dispatch(%{state | idle_buf: rest}, message)
-          {:error, reason} -> {:stop, reason, state}
-        end
+  defp consume_sized(state, buf, frame_len) do
+    {frame, rest} = :erlang.split_binary(buf, 4 + frame_len)
+
+    case PeerMessage.decode(frame) do
+      {:ok, message, _} -> idle_dispatch(%{state | idle_buf: rest}, message)
+      {:error, reason} -> {:stop, reason, state}
     end
   end
 
@@ -842,7 +848,7 @@ defmodule TorrentClient.PeerWorker do
 
         state =
           if since == 1 or rem(since, @progress_every) == 0 or
-               now - state.last_progress_at >= @progress_gap_ms do
+               now - state.last_progress_at >= state.progress_gap do
             report(state, {:block_progress, index})
             %{state | last_progress_at: now}
           else

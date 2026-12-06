@@ -1,9 +1,9 @@
 defmodule TorrentClient.PieceSchedulerTest do
   @moduledoc """
-  Pure piece selection with connection affinity: a connected holder wins
-  over a new dial (no handshake), rarest-first among the rest, endgame
-  duplicates through the same seam. Unconnected inputs behave exactly
-  like the legacy rarest-first seam did.
+  Pure piece selection: rarest-first, with a connected holder breaking
+  ties among equally rare pieces (no new dial). Endgame duplicates
+  through the same seam. Unconnected inputs behave exactly like the
+  legacy rarest-first seam did.
   """
 
   use ExUnit.Case, async: true
