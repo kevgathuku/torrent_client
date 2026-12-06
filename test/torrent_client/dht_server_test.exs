@@ -105,6 +105,23 @@ defmodule TorrentClient.DhtServerTest do
     {_txid, {:response, _, %{"id" => _}}} = query(port, "ping", %{})
   end
 
+  test "get_peers serves contacts closest to the requested hash" do
+    # Server id is mid-range: nearest-self is B, nearest-zeros is A.
+    {server, port} = start_server(node_id: :binary.copy(<<128>>, 20))
+    ref = Process.monitor(Process.whereis(server))
+    a = :binary.copy(<<0>>, 20)
+    b = :binary.copy(<<255>>, 20)
+
+    query(port, "ping", %{}, a)
+    query(port, "ping", %{}, b)
+
+    {_txid, {:response, _, %{"nodes" => nodes}}} =
+      query(port, "get_peers", %{"info_hash" => :binary.copy(<<0>>, 20)})
+
+    assert binary_part(nodes, 0, 20) == a
+    refute_receive {:DOWN, ^ref, :process, _, _}, 100
+  end
+
   test "peers_for reads empty when nobody answers" do
     {server, _} = start_server(bootstrap_nodes: [{{127, 0, 0, 1}, 1}])
     task = DhtServer.peers_for(server, :crypto.strong_rand_bytes(20), lookup_timeout: 1_000)
