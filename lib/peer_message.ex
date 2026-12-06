@@ -71,13 +71,46 @@ defmodule PeerMessage do
     defstruct [:ext_id, :payload]
   end
 
+  defmodule Suggest do
+    @moduledoc "BEP-6 suggest: advisory piece index the peer would like us to take."
+    @enforce_keys [:index]
+    defstruct [:index]
+  end
+
+  defmodule HaveAll do
+    @moduledoc "BEP-6 have-all: replaces the bitfield, the peer has everything."
+    defstruct []
+  end
+
+  defmodule HaveNone do
+    @moduledoc "BEP-6 have-none: replaces the bitfield, the peer has nothing."
+    defstruct []
+  end
+
+  defmodule Reject do
+    @moduledoc "BEP-6 reject: the request for this block will not be served."
+    @enforce_keys [:index, :begin, :length]
+    defstruct [:index, :begin, :length]
+  end
+
+  defmodule AllowedFast do
+    @moduledoc "BEP-6 allowed-fast: this piece may be requested even while choked."
+    @enforce_keys [:index]
+    defstruct [:index]
+  end
+
   alias __MODULE__.{
     Bitfield,
     Cancel,
     Choke,
+    AllowedFast,
     Extended,
     Have,
+    HaveAll,
+    HaveNone,
     Interested,
+    Reject,
+    Suggest,
     KeepAlive,
     NotInterested,
     Piece,
@@ -113,6 +146,16 @@ defmodule PeerMessage do
       when ext_id in 0..255 and is_binary(payload) do
     {:ok, <<byte_size(payload) + 2::32-big, 20, ext_id, payload::binary>>}
   end
+
+  def encode(%Suggest{index: index}), do: {:ok, <<5::32-big, 13, index::32-big>>}
+  def encode(%HaveAll{}), do: {:ok, <<1::32-big, 14>>}
+  def encode(%HaveNone{}), do: {:ok, <<1::32-big, 15>>}
+
+  def encode(%Reject{index: index, begin: begin, length: length}) do
+    encode_sized(16, <<index::32-big, begin::32-big, length::32-big>>, length)
+  end
+
+  def encode(%AllowedFast{index: index}), do: {:ok, <<5::32-big, 17, index::32-big>>}
 
   defp encode_sized(id, payload, size) when size in 1..@max_block_length do
     {:ok, <<byte_size(payload) + 1::32-big, id, payload::binary>>}
@@ -161,6 +204,19 @@ defmodule PeerMessage do
 
   defp decode_message(<<20, ext_id, payload::binary>>, rest) do
     {:ok, %Extended{ext_id: ext_id, payload: payload}, rest}
+  end
+
+  defp decode_message(<<13, index::32-big>>, rest), do: {:ok, %Suggest{index: index}, rest}
+  defp decode_message(<<14>>, rest), do: {:ok, %HaveAll{}, rest}
+  defp decode_message(<<15>>, rest), do: {:ok, %HaveNone{}, rest}
+
+  defp decode_message(<<16, index::32-big, begin::32-big, length::32-big>>, rest)
+       when length in 1..@max_block_length do
+    {:ok, %Reject{index: index, begin: begin, length: length}, rest}
+  end
+
+  defp decode_message(<<17, index::32-big>>, rest) do
+    {:ok, %AllowedFast{index: index}, rest}
   end
 
   defp decode_message(<<6, _::binary>>, _rest), do: {:error, :block_out_of_bounds}

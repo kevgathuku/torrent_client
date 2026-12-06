@@ -6,7 +6,7 @@ defmodule Mix.Tasks.Torrent do
   anything fancier — no custom control protocol here).
 
       mix torrent parse PATH
-      mix torrent download PATH [--dir DIR] [--timeout MS]
+      mix torrent download PATH_OR_MAGNET [--dir DIR] [--timeout MS] [--peer HOST:PORT]
       mix torrent status [ID_OR_PATH]
       mix torrent pause ID_OR_PATH
       mix torrent resume ID_OR_PATH
@@ -35,6 +35,7 @@ defmodule Mix.Tasks.Torrent do
 
   use Mix.Task
 
+  alias Peer
   alias TorrentClient.Session
 
   @log_levels ~w(debug info warning error)
@@ -108,31 +109,59 @@ defmodule Mix.Tasks.Torrent do
 
   defp download(args) do
     {opts, positional, _} =
-      OptionParser.parse(args, switches: [dir: :string, timeout: :integer])
+      OptionParser.parse(args, switches: [dir: :string, timeout: :integer, peer: :keep])
 
-    path =
+    target =
       case positional do
-        [path | _] -> path
-        [] -> Mix.raise("usage: mix torrent download PATH [--dir DIR]")
+        [target | _] ->
+          target
+
+        [] ->
+          Mix.raise("usage: mix torrent download PATH_OR_MAGNET [--dir DIR] [--peer HOST:PORT]")
       end
 
     ensure_session()
 
     add_opts =
-      [base_dir: opts[:dir], announce_timeout: opts[:timeout] || 35_000]
+      ([base_dir: opts[:dir], announce_timeout: opts[:timeout] || 35_000] ++
+         peer_opts(opts))
       |> Enum.reject(fn {_k, v} -> is_nil(v) end)
 
     id =
-      case Session.add_torrent(path, add_opts) do
+      case add_target(target, add_opts) do
         {:ok, id} -> id
-        {:error, reason} -> Mix.raise("cannot add #{path}: #{inspect(reason)}")
+        {:error, reason} -> Mix.raise("cannot add #{target}: #{inspect(reason)}")
       end
 
     Mix.shell().info("added #{id}")
 
     case await_terminal(id) do
       :complete -> Mix.shell().info("complete #{id}")
-      terminal -> Mix.raise("#{path}: #{terminal}")
+      terminal -> Mix.raise("#{target}: #{terminal}")
+    end
+  end
+
+  # Magnets resolve through the swarm; anything else is a .torrent path.
+  defp add_target("magnet:" <> _ = uri, opts), do: Session.add_magnet(uri, opts)
+  defp add_target(path, opts), do: Session.add_torrent(path, opts)
+
+  defp peer_opts(opts) do
+    case Keyword.get_values(opts, :peer) do
+      [] -> []
+      hosts -> [peers: Enum.map(hosts, &parse_peer!/1)]
+    end
+  end
+
+  defp parse_peer!(host_port) do
+    case Regex.run(~r/^(.*):(\d+)$/, host_port, capture: :all_but_first) do
+      [host, port] ->
+        case :inet.parse_address(String.to_charlist(host)) do
+          {:ok, ip} -> %Peer{ip_tuple: ip, port: String.to_integer(port)}
+          {:error, _} -> Mix.raise("bad --peer #{inspect(host_port)}: unparseable IP")
+        end
+
+      nil ->
+        Mix.raise("bad --peer #{inspect(host_port)}: want HOST:PORT")
     end
   end
 

@@ -6,7 +6,7 @@ defmodule DomainPurityTest do
   """
   use ExUnit.Case, async: true
 
-  @domain_files ~w(lib/peer.ex lib/torrent.ex lib/handshake.ex lib/tracker.ex lib/peer_message.ex lib/peer_state.ex lib/download_state.ex lib/torrent_client/udp_tracker.ex lib/torrent_client/dht.ex lib/torrent_client/dht_table.ex lib/torrent_client/piece_scheduler.ex lib/torrent_client/session_lookup.ex lib/torrent_client/extension.ex)
+  @domain_files ~w(lib/peer.ex lib/torrent.ex lib/handshake.ex lib/tracker.ex lib/peer_message.ex lib/peer_state.ex lib/download_state.ex lib/torrent_client/udp_tracker.ex lib/torrent_client/dht.ex lib/torrent_client/dht_table.ex lib/torrent_client/piece_scheduler.ex lib/torrent_client/session_lookup.ex lib/torrent_client/extension.ex lib/torrent_client/magnet.ex lib/torrent_client/metadata.ex lib/torrent_client/fast_set.ex)
   @banned [
     ~r/\bGenServer\b/,
     ~r/:gen_tcp\b/,

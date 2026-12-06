@@ -5,12 +5,198 @@ defmodule TorrentSeeds do
   neither duplicates the seed doubles.
   """
 
-  alias PeerMessage.{Bitfield, Interested, Piece, Request, Unchoke}
+  alias PeerMessage.{
+    AllowedFast,
+    Bitfield,
+    Extended,
+    HaveNone,
+    Interested,
+    Piece,
+    Request,
+    Unchoke
+  }
 
   @piece_length 16_384
   @seed_id String.duplicate("S", 20)
 
   def piece_length, do: @piece_length
+
+  # Magnet seed: the first connection fetches metadata (BEP-9), later
+  # ones serve pieces. The fetch must finish before the coordinator
+  # dials, so connection order is deterministic. Returns the port.
+  def seed_magnet(info_hash, metadata, data) do
+    {listen, port} = listen!()
+    spawn(fn -> magnet_loop(listen, info_hash, metadata, data, 1) end)
+    port
+  end
+
+  # Reject-only metadata seed: offers the extension, then rejects
+  # every request. Handshake carries the extension bit but not the
+  # fast bit, so no HaveNone may arrive either.
+  def seed_magnet_reject(info_hash) do
+    {listen, port} = listen!()
+    spawn(fn -> reject_loop(listen, info_hash) end)
+    port
+  end
+
+  defp reject_loop(listen, info_hash) do
+    {:ok, sock} = :gen_tcp.accept(listen, 10_000)
+    reject_serve(sock, info_hash)
+    reject_loop(listen, info_hash)
+  end
+
+  defp reject_serve(sock, info_hash) do
+    {:ok, bytes} = :gen_tcp.recv(sock, 68, 5_000)
+    {:ok, %Handshake{info_hash: ^info_hash}} = Handshake.deserialize(bytes)
+
+    :ok =
+      :gen_tcp.send(
+        sock,
+        <<19>> <> "BitTorrent protocol" <> <<0, 0, 0, 0, 0, 0x10, 0, 0>> <> info_hash <> @seed_id
+      )
+
+    {:ok, %Interested{}, <<>>} = magnet_recv(sock)
+    {:ok, %Unchoke{}, <<>>} = magnet_recv(sock)
+    {:ok, %Extended{ext_id: 0, payload: ours}, <<>>} = magnet_recv(sock)
+    {:ok, %{"m" => %{"ut_metadata" => our_id}}} = Bento.decode(ours)
+
+    {:ok, payload} =
+      Bento.encode!(%{"m" => %{"ut_metadata" => 3}, "metadata_size" => 100})
+      |> then(&{:ok, &1})
+
+    :ok = magnet_send(sock, %Extended{ext_id: 0, payload: payload})
+    # Nothing held: peers see the empty set and reroute at once.
+    # No Unchoke follows, so piece requests never legally start.
+    :ok = magnet_send(sock, %Bitfield{bits: <<>>})
+    reject_drain(sock, our_id)
+  end
+
+  defp reject_drain(sock, our_id) do
+    case magnet_recv(sock) do
+      {:ok, %Extended{ext_id: 3, payload: req}, <<>>} ->
+        {:request, 0} = TorrentClient.Metadata.parse(req)
+
+        :ok =
+          magnet_send(sock, %Extended{ext_id: our_id, payload: TorrentClient.Metadata.reject(0)})
+
+        :gen_tcp.close(sock)
+
+      {:ok, _other, <<>>} ->
+        reject_drain(sock, our_id)
+
+      {:error, _} ->
+        :gen_tcp.close(sock)
+    end
+  end
+
+  defp magnet_loop(listen, info_hash, metadata, data, n) do
+    {:ok, sock} = :gen_tcp.accept(listen, 10_000)
+
+    if n == 1 do
+      magnet_metadata_seed(sock, info_hash, metadata)
+    else
+      magnet_piece_seed(sock, info_hash, data)
+    end
+
+    magnet_loop(listen, info_hash, metadata, data, n + 1)
+  end
+
+  defp magnet_metadata_seed(sock, info_hash, metadata) do
+    {:ok, bytes} = :gen_tcp.recv(sock, 68, 5_000)
+    {:ok, %Handshake{info_hash: ^info_hash}} = Handshake.deserialize(bytes)
+    :ok = :gen_tcp.send(sock, Handshake.init(info_hash, @seed_id) |> Handshake.serialize())
+    {:ok, %Interested{}, <<>>} = magnet_recv(sock)
+    {:ok, %Unchoke{}, <<>>} = magnet_recv(sock)
+    {:ok, %HaveNone{}, <<>>} = magnet_recv(sock)
+    {:ok, %Extended{ext_id: 0, payload: ours}, <<>>} = magnet_recv(sock)
+    {:ok, %{"m" => %{"ut_metadata" => our_id}}} = Bento.decode(ours)
+
+    {:ok, payload} =
+      Bento.encode!(%{"m" => %{"ut_metadata" => 3}, "metadata_size" => byte_size(metadata)})
+      |> then(&{:ok, &1})
+
+    :ok = magnet_send(sock, %Extended{ext_id: 0, payload: payload})
+    magnet_serve_metadata(sock, metadata, 3, our_id)
+  end
+
+  defp magnet_serve_metadata(sock, metadata, req_id, resp_id) do
+    Stream.iterate(0, &(&1 + 1))
+    |> Enum.reduce_while(:ok, fn piece, :ok ->
+      magnet_serve_piece(sock, metadata, req_id, resp_id, piece)
+    end)
+  end
+
+  defp magnet_serve_piece(sock, metadata, req_id, resp_id, piece) do
+    total = byte_size(metadata)
+
+    case magnet_recv(sock) do
+      {:ok, %Extended{ext_id: ^req_id, payload: req}, <<>>} ->
+        {:request, ^piece} = TorrentClient.Metadata.parse(req)
+        first = piece * TorrentClient.Metadata.piece_size()
+
+        bytes =
+          binary_part(metadata, first, min(TorrentClient.Metadata.piece_size(), total - first))
+
+        :ok =
+          magnet_send(sock, %Extended{
+            ext_id: resp_id,
+            payload: TorrentClient.Metadata.data(piece, total, bytes)
+          })
+
+        if first + byte_size(bytes) >= total, do: {:halt, :ok}, else: {:cont, :ok}
+
+      _other ->
+        {:halt, :ok}
+    end
+  end
+
+  defp magnet_piece_seed(sock, info_hash, data) do
+    {:ok, bytes} = :gen_tcp.recv(sock, 68, 5_000)
+    {:ok, %Handshake{info_hash: ^info_hash}} = Handshake.deserialize(bytes)
+    :ok = :gen_tcp.send(sock, Handshake.init(info_hash, @seed_id) |> Handshake.serialize())
+    {:ok, %Interested{}, <<>>} = magnet_recv(sock)
+    {:ok, %Unchoke{}, <<>>} = magnet_recv(sock)
+    {:ok, %Extended{}, <<>>} = magnet_recv(sock)
+    # The worker offers its canonical set: drain exactly those frames.
+    Enum.each(
+      TorrentClient.FastSet.generate({127, 0, 0, 1}, info_hash, length(data)),
+      fn _ -> {:ok, %AllowedFast{}, <<>>} = magnet_recv(sock) end
+    )
+
+    total = length(data)
+    :ok = magnet_send(sock, %Bitfield{bits: full_bits(total)})
+    :ok = magnet_send(sock, %Unchoke{})
+    magnet_serve_pieces(sock, data)
+  end
+
+  defp magnet_serve_pieces(sock, data) do
+    case magnet_recv(sock) do
+      {:ok, %Request{index: index, begin: begin, length: length}, <<>>} ->
+        :ok =
+          magnet_send(sock, %Piece{
+            index: index,
+            begin: begin,
+            block: binary_part(Enum.at(data, index), begin, length)
+          })
+
+        magnet_serve_pieces(sock, data)
+
+      {:error, _} ->
+        :ok
+    end
+  end
+
+  defp magnet_recv(sock) do
+    with {:ok, <<length::32-big>>} <- :gen_tcp.recv(sock, 4, 5_000),
+         {:ok, payload} <- :gen_tcp.recv(sock, length, 5_000) do
+      PeerMessage.decode(<<length::32-big, payload::binary>>)
+    end
+  end
+
+  defp magnet_send(sock, message) do
+    {:ok, bytes} = PeerMessage.encode(message)
+    :gen_tcp.send(sock, bytes)
+  end
 
   # Minimal single-file .torrent around random data. `extra` merges
   # additional top-level keys (e.g. `%{"url-list" => [...]}` for webseed

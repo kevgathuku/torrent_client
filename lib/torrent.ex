@@ -225,6 +225,23 @@ defmodule Torrent do
   def remaining(%{info: info}), do: info_total(info)
   def remaining(info) when is_map(info), do: info_total(info)
 
+  @doc """
+  Piece count for an info map, rounding the last short piece up.
+  Needed wherever a whole-swarm view (HaveAll) must be enumerated.
+  """
+  @spec piece_count(map()) :: {:ok, pos_integer()} | {:error, term()}
+  def piece_count(%{:"piece length" => plen} = info) when is_integer(plen) and plen > 0 do
+    total = info_total(info)
+
+    if total > 0 do
+      {:ok, div(total + plen - 1, plen)}
+    else
+      {:error, :empty_torrent}
+    end
+  end
+
+  def piece_count(_info), do: {:error, :invalid_info}
+
   defp info_total(%{files: files}) when is_list(files) do
     Enum.reduce(files, 0, fn file, acc -> acc + file.length end)
   end

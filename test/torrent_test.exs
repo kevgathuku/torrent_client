@@ -277,5 +277,11 @@ defmodule TorrentTest do
       assert Torrent.split_span(entries, 5, 5) == [{"a", 5, 1}, {"b", 0, 4}]
       assert Torrent.split_span(entries, 0, 6) == [{"a", 0, 6}]
     end
+
+    test "piece_count rounds the last short piece up" do
+      info = %{:"piece length" => 4, name: "f.bin", length: 10}
+      assert Torrent.piece_count(info) == {:ok, 3}
+      assert {:error, _} = Torrent.piece_count(%{})
+    end
   end
 end

@@ -34,23 +34,39 @@ defmodule TorrentClient.PeerWorker do
   # Choke/NotInterested arrive too but need no name: the dispatch
   # catch-all routes every posture message through PeerState.handle/2.
   alias PeerMessage.{
+    AllowedFast,
     Bitfield,
     Cancel,
     Extended,
     Have,
+    HaveAll,
+    HaveNone,
     Interested,
     KeepAlive,
     Piece,
+    Reject,
     Request,
+    Suggest,
     Unchoke
   }
 
-  alias TorrentClient.{Extension, MSE, PeerPipeline, Transport}
+  alias TorrentClient.{Extension, FastSet, Metadata, MSE, PeerPipeline, Transport}
 
   @block_size 16_384
   @handshake_size 68
-  # BEP-10 reserves extended-message id 0 for the handshake.
+  # BEP-10 reserves extended-message id 0 for the handshake. Our
+  # ut_metadata id is ours to choose (ids are per-sender); it is only
+  # advertised while we hold metadata to serve.
   @ext_handshake_id Extension.handshake_id()
+  @our_ut_metadata_id 1
+
+  # BEP-6 adds five messages; the serve/idle loops stay oblivious
+  # behind one guard each.
+  defguardp is_fast_message(message)
+            when is_struct(message, HaveAll) or is_struct(message, HaveNone) or
+                   is_struct(message, Suggest) or is_struct(message, Reject) or
+                   is_struct(message, AllowedFast)
+
   @recv_timeout 10_000
   @max_inflight 5
   # Progress reports batch at this cadence (plus the first block as the
@@ -178,9 +194,17 @@ defmodule TorrentClient.PeerWorker do
       # Ours is empty until an extension lands; the bus itself is
       # always on once the peer sets the handshake bit.
       ext_map: %{},
-      our_extensions: %{},
-      # ffa.8/8kw: extract ext handling into a PeerExtensions router
-      # once a second ext-id behavior lands (today only id 0 exists).
+      our_extensions: our_extensions(opts),
+      # Full metadata bytes when the session holds them (from the
+      # .torrent or a fetch); advertised and served, never partial.
+      metadata: Keyword.get(opts, :metadata),
+      # BEP-6: negotiated by the handshake bit; gates the fast
+      # messages below. The allowed set is the peer's offer to serve
+      # these pieces even while choking us (fast-start).
+      fast: false,
+      allowed: MapSet.new(),
+      # Extension routing lives in serve_ext/idle_ext; extract a
+      # PeerExtensions router once a third ext-id behavior lands.
       blocks: [],
       inflight: [],
       received: %{}
@@ -347,7 +371,8 @@ defmodule TorrentClient.PeerWorker do
   defp idle_dispatch(state, %Piece{}), do: consume_idle(state)
   defp idle_dispatch(state, %Request{}), do: consume_idle(state)
   defp idle_dispatch(state, %Cancel{}), do: consume_idle(state)
-  defp idle_dispatch(state, %Extended{} = message), do: consume_idle(track_ext(state, message))
+  defp idle_dispatch(state, %Extended{} = message), do: idle_ext(state, message)
+  defp idle_dispatch(state, message) when is_fast_message(message), do: idle_fast(state, message)
 
   defp idle_dispatch(state, message) do
     case PeerState.handle(state.peer_state, message) do
@@ -551,6 +576,7 @@ defmodule TorrentClient.PeerWorker do
   # BEP-10: our ext handshake follows the standard one to supporting
   # peers, before any piece traffic. The peer's own handshake may
   # arrive before or after ours; both orders merge the same way.
+  # BEP-6 fast is negotiated by the handshake bit alongside it.
   defp arm_peer(state) do
     info_hash = state.info_hash
 
@@ -558,8 +584,9 @@ defmodule TorrentClient.PeerWorker do
          {:ok, %Handshake{info_hash: ^info_hash} = peer_hs} <- safe_deserialize(bytes),
          {:ok, state} <- send_message(state, %Interested{}),
          {:ok, state} <- send_message(state, %Unchoke{}),
-         {:ok, state} <- maybe_send_ext(state, peer_hs) do
-      {:ok, state}
+         {:ok, state} <- maybe_send_ext(state, peer_hs),
+         {:ok, state} <- send_allowed_fast(state, peer_hs) do
+      {:ok, %{state | fast: Handshake.supports_fast?(peer_hs)}}
     else
       {:ok, %Handshake{}} -> {:error, :info_hash_mismatch}
       {:error, reason} -> {:error, reason}
@@ -578,6 +605,28 @@ defmodule TorrentClient.PeerWorker do
       send_message(state, %Extended{ext_id: @ext_handshake_id, payload: payload})
     else
       {:ok, state}
+    end
+  end
+
+  # BEP-6: offer starting peers their allowed-fast set right after the
+  # handshake, while choked or not. Needs our piece count, which the
+  # assigned info always carries.
+  defp send_allowed_fast(state, peer_hs) do
+    if Handshake.supports_fast?(peer_hs) do
+      with {:ok, count} <- Torrent.piece_count(state.info) do
+        send_allowed_set(state, FastSet.generate(state.peer.ip_tuple, state.info_hash, count))
+      end
+    else
+      {:ok, state}
+    end
+  end
+
+  defp send_allowed_set(state, []), do: {:ok, state}
+
+  defp send_allowed_set(state, [index | rest]) do
+    case send_message(state, %AllowedFast{index: index}) do
+      {:ok, state} -> send_allowed_set(state, rest)
+      {:error, _} = err -> err
     end
   end
 
@@ -734,9 +783,16 @@ defmodule TorrentClient.PeerWorker do
   end
 
   defp sendable?(state) do
-    not state.peer_state.peer_choking and length(state.inflight) < state.pipeline.depth and
-      next_block(state) != nil and peer_may_have?(state)
+    (not state.peer_state.peer_choking or allowed_piece?(state)) and
+      length(state.inflight) < state.pipeline.depth and next_block(state) != nil and
+      peer_may_have?(state)
   end
+
+  # BEP-6 fast-start: the peer serves these pieces even while choking.
+  defp allowed_piece?(%{fast: true, allowed: allowed, piece_index: index}),
+    do: MapSet.member?(allowed, index)
+
+  defp allowed_piece?(_state), do: false
 
   defp peer_may_have?(state) do
     not state.bitfield_seen or
@@ -814,7 +870,8 @@ defmodule TorrentClient.PeerWorker do
   # peer's map, any other extension id is ignored, and neither disturbs
   # the piece in flight. Unknown ids must not reach PeerState, which
   # fails closed on structs outside BEP-3.
-  defp dispatch(state, %Extended{} = message), do: serve(track_ext(state, message))
+  defp dispatch(state, %Extended{} = message), do: serve_ext(state, message)
+  defp dispatch(state, message) when is_fast_message(message), do: serve_fast(state, message)
   defp dispatch(state, message), do: handle_posture(track(state, message), message)
 
   defp track(state, %Bitfield{}), do: %{state | bitfield_seen: true}
@@ -826,7 +883,153 @@ defmodule TorrentClient.PeerWorker do
     %{state | ext_map: merge_ext(state.ext_map, peer_map)}
   end
 
-  defp track_ext(state, %Extended{}), do: state
+  # Extension traffic routes by id. ids are per-sender namespaces:
+  # incoming requests ride the id WE advertised, replies go out on
+  # the peer's. Anything else is ignored (ffa.7 contract).
+  defp serve_ext(state, %Extended{ext_id: id, payload: payload} = message) do
+    cond do
+      id == @ext_handshake_id -> serve(track_ext(state, message))
+      id == @our_ut_metadata_id -> serve_metadata(state, payload)
+      true -> serve(state)
+    end
+  end
+
+  defp idle_ext(state, %Extended{ext_id: id, payload: payload} = message) do
+    cond do
+      id == @ext_handshake_id -> consume_idle(track_ext(state, message))
+      id == @our_ut_metadata_id -> idle_metadata(state, payload)
+      true -> consume_idle(state)
+    end
+  end
+
+  defp metadata_id(state), do: Map.get(state.ext_map, "ut_metadata")
+
+  defp our_extensions(opts) do
+    if is_binary(Keyword.get(opts, :metadata)) do
+      %{"ut_metadata" => @our_ut_metadata_id}
+    else
+      %{}
+    end
+  end
+
+  # Serve what we hold, whole: a request names a grid piece of the
+  # full bytes. Anything else (or nothing held) is dropped, never
+  # fatal — the requester moves on to another peer.
+  defp serve_metadata(%{metadata: metadata} = state, payload) when is_binary(metadata) do
+    case Metadata.parse(payload) do
+      {:request, piece} -> serve_metadata_piece(state, piece)
+      _other -> serve(state)
+    end
+  end
+
+  defp serve_metadata(state, _payload), do: serve(state)
+
+  defp idle_metadata(%{metadata: metadata} = state, payload) when is_binary(metadata) do
+    case Metadata.parse(payload) do
+      {:request, piece} -> idle_metadata_piece(state, piece)
+      _other -> consume_idle(state)
+    end
+  end
+
+  defp idle_metadata(state, _payload), do: consume_idle(state)
+
+  defp serve_metadata_piece(state, piece) do
+    case metadata_reply(state, piece) do
+      {:ok, state} -> serve(state)
+      {:error, reason} -> {:stop, reason, state}
+    end
+  end
+
+  defp idle_metadata_piece(state, piece) do
+    case metadata_reply(state, piece) do
+      {:ok, state} -> consume_idle(state)
+      {:error, reason} -> {:stop, reason, state}
+    end
+  end
+
+  # Replies ride the peer's advertised id; without one there is no
+  # address to answer on, so the request is dropped.
+  defp metadata_reply(state, piece) do
+    with id when is_integer(id) <- metadata_id(state),
+         {:ok, bytes} <- metadata_slice(state.metadata, piece) do
+      send_message(state, %Extended{
+        ext_id: id,
+        payload: Metadata.data(piece, byte_size(state.metadata), bytes)
+      })
+    else
+      nil -> {:ok, state}
+      {:error, _} -> {:ok, state}
+    end
+  end
+
+  defp metadata_slice(metadata, piece) do
+    first = piece * Metadata.piece_size()
+    total = byte_size(metadata)
+
+    if first < total do
+      {:ok, binary_part(metadata, first, min(Metadata.piece_size(), total - first))}
+    else
+      {:error, :past_end}
+    end
+  end
+
+  # BEP-6 posture arrives compressed and expands to the BEP-3
+  # message it means, so the whole existing path (track, posture,
+  # report) applies unchanged. Without a negotiated fast bit these
+  # are protocol violations.
+  defp serve_fast(%{fast: false} = state, _message), do: {:stop, :fast_disabled, state}
+  defp serve_fast(state, %HaveAll{} = message), do: serve_expanded(state, message)
+  defp serve_fast(state, %HaveNone{}), do: dispatch(state, %Bitfield{bits: <<>>})
+  defp serve_fast(state, %Suggest{index: index}), do: dispatch(state, %Have{index: index})
+  defp serve_fast(state, %Reject{} = message), do: handle_reject(state, message)
+
+  defp serve_fast(state, %AllowedFast{index: index}) do
+    serve(%{state | allowed: MapSet.put(state.allowed, index)})
+  end
+
+  defp serve_expanded(state, %HaveAll{}) do
+    case Torrent.piece_count(state.info) do
+      {:ok, count} -> dispatch(state, %Bitfield{bits: full_bits(count)})
+      {:error, reason} -> {:stop, reason, state}
+    end
+  end
+
+  defp full_bits(count) do
+    bytes = div(count + 7, 8)
+    value = Bitwise.bsl(1, count) - 1
+    <<value::size(count), 0::size(8 * bytes - count)>>
+  end
+
+  defp idle_fast(%{fast: false} = state, _message), do: {:stop, :fast_disabled, state}
+  defp idle_fast(state, %HaveAll{} = message), do: idle_expanded(state, message)
+  defp idle_fast(state, %HaveNone{}), do: idle_dispatch(state, %Bitfield{bits: <<>>})
+  defp idle_fast(state, %Suggest{index: index}), do: idle_dispatch(state, %Have{index: index})
+
+  # A late reject answers nothing pending: drop it like a late piece.
+  defp idle_fast(state, %Reject{}), do: consume_idle(state)
+
+  defp idle_fast(state, %AllowedFast{index: index}) do
+    consume_idle(%{state | allowed: MapSet.put(state.allowed, index)})
+  end
+
+  defp idle_expanded(state, %HaveAll{}) do
+    case Torrent.piece_count(state.info) do
+      {:ok, count} -> idle_dispatch(state, %Bitfield{bits: full_bits(count)})
+      {:error, reason} -> {:stop, reason, state}
+    end
+  end
+
+  # A reject kills one pending request: drop it so the pipeline
+  # re-requests (possibly from a healthier peer after give-up).
+  # Anything not actually inflight is a protocol violation. The
+  # fast gate already ran in serve_fast, so none is needed here.
+  defp handle_reject(state, %Reject{index: index, begin: begin, length: length}) do
+    if index == state.piece_index and List.keyfind(state.inflight, begin, 0) == {begin, length} do
+      serve(%{state | inflight: List.keydelete(state.inflight, begin, 0)})
+    else
+      {:stop, :unexpected_reject, state}
+    end
+  end
 
   # Later handshakes merge additively; a zero id disables the extension.
   defp merge_ext(known, incoming) do
