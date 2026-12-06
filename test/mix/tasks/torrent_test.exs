@@ -117,6 +117,19 @@ defmodule Mix.Tasks.TorrentTest do
     assert_raise Mix.Error, ~r/usage/, fn -> @task.run([]) end
   end
 
+  test "resume without an argument raises usage" do
+    assert_raise Mix.Error, ~r/usage/, fn -> @task.run(["resume"]) end
+  end
+
+  test "resume of a downloading torrent raises", %{tmp: tmp} do
+    {path, _info, _data} = craft(tmp, "resumedl", 1)
+    base = Path.join(tmp, "resumedl")
+    {:ok, id} = Session.add_torrent(path, base_dir: base, peers: [blackhole()])
+    on_exit(fn -> Session.forget(id) end)
+
+    assert_raise Mix.Error, ~r/already_running/, fn -> @task.run(["resume", id]) end
+  end
+
   test "remove prompts with a keep default on complete torrents", %{tmp: tmp} do
     {path, raw_info, data} = craft(tmp, "rm", 1)
     base = Path.join(tmp, "rm")

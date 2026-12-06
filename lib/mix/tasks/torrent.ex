@@ -245,6 +245,9 @@ defmodule Mix.Tasks.Torrent do
     end
   end
 
+  # The dry-run above already succeeded, so this fails only if the entry
+  # vanishes in between (concurrent forget): a TOCTOU guard, unreachable
+  # deterministically without racing the confirmation prompt.
   defp do_remove(id_or_path, id, files) do
     case Session.remove(id_or_path) do
       {:ok, ^id, _} -> Mix.shell().info("removed #{id} (#{length(files)} file(s))")
