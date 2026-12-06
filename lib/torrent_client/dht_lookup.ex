@@ -34,7 +34,8 @@ defmodule TorrentClient.DhtLookup do
       {:ok, sock} ->
         seeds = resolve_all(Keyword.get(opts, :bootstrap, []))
         cands = index_by_endpoint(seeds ++ Keyword.get(opts, :table, []))
-        deadline = System.monotonic_time(:millisecond) + timeout
+        started_at = System.monotonic_time(:millisecond)
+        deadline = started_at + timeout
 
         ctx = %{
           sock: sock,
@@ -52,13 +53,14 @@ defmodule TorrentClient.DhtLookup do
 
         {:ok,
          %{
+           started_at: started_at,
            peers: MapSet.to_list(peers),
            nodes: MapSet.to_list(learned),
            failed: MapSet.to_list(failed)
          }}
 
       {:error, _} ->
-        {:ok, %{peers: [], nodes: []}}
+        {:ok, %{started_at: 0, peers: [], nodes: [], failed: []}}
     end
   end
 

@@ -74,6 +74,7 @@ defmodule TorrentClient.DhtServer do
        socket: socket,
        node_id: node_id,
        table: table,
+       last_seen: %{},
        bootstrap_nodes: Keyword.get(opts, :bootstrap_nodes, @default_bootstrap),
        cache_path: cache_path,
        learned_since_save: 0
@@ -94,13 +95,48 @@ defmodule TorrentClient.DhtServer do
     {:reply, :inet.port(state.socket), state}
   end
 
+  # Failure reports carry the lookup's start time: an endpoint seen
+  # (learned or answered) after the lookup began is newer evidence
+  # than its silence, so only older silence ejects. Same-report
+  # learns land first, so success always wins ties.
+  @impl true
+  def handle_cast({:learn, nodes, failed, started_at}, state)
+      when is_list(nodes) and is_list(failed) and is_integer(started_at) do
+    now = System.monotonic_time(:millisecond)
+
+    {table, last_seen} =
+      Enum.reduce(nodes, {state.table, state.last_seen}, fn {:node, _id, ip, port} = node,
+                                                            {table, seen} ->
+        {learn_table(table, node), Map.put(seen, {ip, port}, now)}
+      end)
+
+    table =
+      Enum.reduce(failed, table, fn
+        {ip, port}, table when is_tuple(ip) and is_integer(port) ->
+          if Map.get(last_seen, {ip, port}, -1) < started_at do
+            drop_endpoint(table, ip, port)
+          else
+            table
+          end
+
+        _garbage, table ->
+          table
+      end)
+
+    state = %{
+      state
+      | table: table,
+        last_seen: last_seen,
+        learned_since_save: state.learned_since_save + length(nodes)
+    }
+
+    {:noreply, maybe_save(state)}
+  end
+
   @impl true
   def handle_cast({:learn, nodes, failed}, state)
       when is_list(nodes) and is_list(failed) do
-    table = Enum.reduce(nodes, state.table, &learn(&2, &1))
-    table = Enum.reduce(failed, table, fn {ip, port}, table -> drop_endpoint(table, ip, port) end)
-    state = %{state | table: table, learned_since_save: state.learned_since_save + length(nodes)}
-    {:noreply, maybe_save(state)}
+    handle_cast({:learn, nodes, failed, 0}, state)
   end
 
   @impl true
@@ -171,9 +207,14 @@ defmodule TorrentClient.DhtServer do
   end
 
   defp learn(state, id, ip, port) when byte_size(id) == 20 do
+    now = System.monotonic_time(:millisecond)
+
     case DhtTable.insert(state.table, {:node, id, ip, port}) do
-      {:ok, table} -> %{state | table: table}
-      {:full, table} -> %{state | table: table}
+      {:ok, table} ->
+        %{state | table: table, last_seen: Map.put(state.last_seen, {ip, port}, now)}
+
+      {:full, table} ->
+        %{state | table: table, last_seen: Map.put(state.last_seen, {ip, port}, now)}
     end
   end
 
@@ -234,10 +275,12 @@ defmodule TorrentClient.DhtServer do
     %{bucket | nodes: Enum.reject(nodes, &match?({:node, _, ^ip, ^port}, &1))}
   end
 
-  defp learn(table, {:node, _id, _ip, _port} = node) do
+  defp learn_table(table, {:node, _id, _ip, _port} = node) do
     case DhtTable.insert(table, node) do
       {:ok, table} -> table
       {:full, table} -> table
     end
   end
+
+  defp learn_table(table, _garbage), do: table
 end

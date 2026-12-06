@@ -122,6 +122,42 @@ defmodule TorrentClient.DhtServerTest do
     refute_receive {:DOWN, ^ref, :process, _, _}, 100
   end
 
+  test "a stale failure report cannot eject a refreshed node" do
+    {server, port} = start_server()
+    id = :crypto.strong_rand_bytes(20)
+    ep = {{127, 0, 0, 1}, 9999}
+    base = System.monotonic_time(:millisecond)
+
+    # Fresh success, then a failure report from an older lookup.
+    GenServer.cast(server, {:learn, [{:node, id, {127, 0, 0, 1}, 9999}], [], base})
+    GenServer.cast(server, {:learn, [], [ep], base - 60_000})
+    {:ok, _} = DhtServer.port(server)
+
+    {_txid, {:response, _, %{"nodes" => nodes}}} =
+      query(port, "find_node", %{"target" => id})
+
+    assert Enum.any?(Dht.decode_nodes(nodes), fn
+             {:node, got, {127, 0, 0, 1}, 9999} -> got == id
+             _ -> false
+           end)
+  end
+
+  test "a fresh failure report still ejects the endpoint" do
+    {server, port} = start_server()
+    id = :crypto.strong_rand_bytes(20)
+    ep = {{127, 0, 0, 1}, 9998}
+    base = System.monotonic_time(:millisecond)
+
+    GenServer.cast(server, {:learn, [{:node, id, {127, 0, 0, 1}, 9998}], [], base})
+    GenServer.cast(server, {:learn, [], [ep], base + 60_000})
+    {:ok, _} = DhtServer.port(server)
+
+    {_txid, {:response, _, %{"nodes" => nodes}}} =
+      query(port, "find_node", %{"target" => id})
+
+    assert Dht.decode_nodes(nodes) == []
+  end
+
   test "peers_for reads empty when nobody answers" do
     {server, _} = start_server(bootstrap_nodes: [{{127, 0, 0, 1}, 1}])
     task = DhtServer.peers_for(server, :crypto.strong_rand_bytes(20), lookup_timeout: 1_000)
