@@ -7,6 +7,8 @@ in `.agents/skills/` and are not tracked here.)
 
 ### Added
 
+- Persistent peer connections: one worker holds one peer connection across many pieces (idle between assignments with keepalive/Have polling), so torrents cost handshakes per peer instead of per piece. The pure `PieceScheduler` prefers started pieces with known-remaining blocks, then rarest-first (connected holders break rarity ties without overruling rarity), then endgame duplication; progress reports batch (first block, every fourth, or after 1s of silence) instead of per-block chatter, and the default peer cap rises from 4 to 50.
+
 - OTP Application with Registry plus session supervisor; per-identity addressing ends the named-singleton trap.
 - Network, disk, and clock effect seams (behaviours + Mox doubles); workers take impls via start opts.
 - BEP-3 peer wire codec: per-message structs, length-prefixed encode/decode with error envelopes, 16 KiB cap, IPv4/IPv6 compact parsing.
@@ -41,3 +43,4 @@ in `.agents/skills/` and are not tracked here.)
 - Integration-test timing flake (assert_receive window too tight under load).
 - Tracker-supplied peers in loopback/unspecified/link-local/multicast ranges (IPv4 and IPv6, mapped forms judged by their embedded IPv4) are dropped before dialing; dictionary-model address text parses literally (dotted quad plus full, compressed, and mapped IPv6) and never triggers DNS resolution; dictionary-model ports outside 1..65535 reject the response, and compact peers with port 0 are dropped.
 - Private (`info.private=1`) torrents stay tracker-only: their info-hash is never sent to DHT nodes, and DHT-discovered peers are never dialed for them (BEP-27). Public torrents are unchanged.
+- A redundant unchoke no longer discards outstanding block requests: only a real choke-to-unchoke transition re-arms the pipeline, so duplicate requests (and their stale answers landing on the next piece) stop happening on persistent connections.

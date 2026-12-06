@@ -106,11 +106,15 @@ defmodule UtpPeerTest do
         piece_hash: ctx.hash,
         base_dir: ctx.base,
         transport: :utp,
-        recv_timeout: 2_000
+        recv_timeout: 2_000,
+        report_to: self()
       )
 
-    assert_receive {:EXIT, ^pid, :normal}, 10_000
+    assert_receive {:piece_complete, ^pid, 0}, 10_000
     assert Disk.read_piece(ctx.base, ctx.info, 0) == {:ok, ctx.data}
+    assert Process.alive?(pid)
+    GenServer.stop(pid, :normal)
+    assert_receive {:EXIT, ^pid, :normal}, 10_000
     send(peer, {:close})
   end
 

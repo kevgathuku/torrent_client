@@ -215,10 +215,20 @@ defmodule MsePeerTest do
       serve_piece(sock, data)
       serve_piece(sock, data)
       send(parent, :legacy_done)
+      drain_until_close(sock)
     else
       _ ->
         :gen_tcp.close(sock)
         legacy_loop(listen, info_hash, data, parent, n + 1)
+    end
+  end
+
+  # The worker idles on its open connection after completing: keep
+  # serving until the test stops it, so the close is test-driven.
+  defp drain_until_close(sock) do
+    case :gen_tcp.recv(sock, 0, 30_000) do
+      {:ok, _} -> drain_until_close(sock)
+      {:error, _} -> :ok
     end
   end
 
@@ -255,11 +265,16 @@ defmodule MsePeerTest do
     Process.flag(:trap_exit, true)
 
     {:ok, pid} =
-      PeerWorker.start_link(worker_opts(ctx, info_hash, port, encryption: :require_mse))
+      PeerWorker.start_link(
+        worker_opts(ctx, info_hash, port, encryption: :require_mse, report_to: parent)
+      )
 
-    assert_receive {:EXIT, ^pid, :normal}, 8_000
-    assert_receive {:mse_proof, true}, 1_000
+    assert_receive {:mse_proof, true}, 8_000
+    assert_receive {:piece_complete, ^pid, 0}, 8_000
     assert Disk.read_piece(ctx.base, ctx.info, 0) == {:ok, ctx.data}
+    assert Process.alive?(pid)
+    GenServer.stop(pid, :normal)
+    assert_receive {:EXIT, ^pid, :normal}, 5_000
   end
 
   test "require_mse rejects a plaintext downgrade", ctx do
@@ -285,13 +300,18 @@ defmodule MsePeerTest do
     Process.flag(:trap_exit, true)
 
     {:ok, pid} =
-      PeerWorker.start_link(worker_opts(ctx, info_hash, port, encryption: :prefer_mse))
+      PeerWorker.start_link(
+        worker_opts(ctx, info_hash, port, encryption: :prefer_mse, report_to: parent)
+      )
 
-    assert_receive {:EXIT, ^pid, :normal}, 8_000
     assert_receive {:accepted, 1}, 1_000
-    assert_receive {:accepted, 2}, 5_000
+    assert_receive {:accepted, 2}, 8_000
     assert_receive :legacy_done, 5_000
+    assert_receive {:piece_complete, ^pid, 0}, 5_000
     assert Disk.read_piece(ctx.base, ctx.info, 0) == {:ok, ctx.data}
+    assert Process.alive?(pid)
+    GenServer.stop(pid, :normal)
+    assert_receive {:EXIT, ^pid, :normal}, 5_000
   end
 
   test "require_mse fails closed with no retry against a legacy peer", ctx do

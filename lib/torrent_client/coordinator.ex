@@ -3,14 +3,19 @@ defmodule TorrentClient.Coordinator do
   Per-torrent download coordinator: owns all torrent state, assigns
   pieces to peer workers rarest-first, and watches for stalls.
 
-  Workers are one-piece `PeerWorker` processes owned by the sibling
-  `PeerSupervisor`; they report upward (`:availability`, `:block_progress`,
-  `:piece_complete`, `:piece_timeout`) and never share state. The
-  coordinator monitors every worker it starts:
+  Workers are persistent per-peer `PeerWorker` processes owned by the
+  sibling `PeerSupervisor`; they report upward (`:availability`,
+  `:block_progress`, `:piece_complete`, `:piece_missing`,
+  `:piece_timeout`) and never share state. One worker holds one
+  connection across many pieces, idling between assignments, so the
+  coordinator reuses idle workers holding the piece before dialing.
+  The coordinator monitors every worker it starts:
 
-  - `:normal` exit with the piece verified means done (completion message
-    always arrives first); `:normal` without verification means the peer
-    lacks the piece, so it is recorded missing and the piece requeues.
+  - `:piece_complete` marks the worker idle for reuse; `:piece_missing`
+    records the miss, requeues, and idles the worker the same way.
+    A `:normal` exit of a verified piece is the same done signal from
+    a raced stop; `:normal` without verification means the peer lacks
+    the piece, so it is recorded missing and the piece requeues.
   - Abnormal exits requeue the piece and count against the peer; past the
     failure budget the peer is skipped. Workers are temporary, so no
     orphans ever restart behind the coordinator: every live worker is
@@ -37,9 +42,12 @@ defmodule TorrentClient.Coordinator do
 
   require Logger
 
-  alias TorrentClient.{PeerWorker, Telemetry, Transport, WebseedWorker}
+  alias TorrentClient.{PeerWorker, PieceScheduler, Telemetry, Transport, WebseedWorker}
 
-  @default_max_peers 4
+  # 50 persistent connections: handshakes happen once per peer, so the
+  # cap bounds steady-state sockets, not per-piece dial bursts.
+  @default_max_peers 50
+  @default_idle_timeout 120_000
   # Headroom for the worker's additive-increase / multiplicative-decrease
   # pipeline: it starts at 5 and grows
   # toward this cap on links with bandwidth to spare (a 100ms-RTT peer
@@ -48,6 +56,7 @@ defmodule TorrentClient.Coordinator do
   @default_watchdog_timeout 60_000
   @default_max_stalls 3
   @default_max_peer_failures 3
+  @progress_gap_default_ms 1_000
 
   @doc """
   Start the coordinator. Required: `:info` (torrent info map),
@@ -63,9 +72,12 @@ defmodule TorrentClient.Coordinator do
   to webseed — one optimistic dial each, then the working source wins),
   `:webseed_http` (default `TorrentClient.WebseedHttpClient`),
   `:max_peers`
-  (default #{@default_max_peers}), `:max_inflight`, `:watchdog_timeout`
+  (default #{@default_max_peers} caps concurrent assignments — idle
+  connections held for reuse past their piece don't count, so open
+  sockets can briefly exceed it until `:idle_timeout`), `:max_inflight`, `:watchdog_timeout`
   ms, `:max_stalls`, `:max_peer_failures`, `:recv_timeout`/
-  `:piece_timeout` ms passed to workers, `:encryption` (`:plaintext`,
+  `:piece_timeout` ms and `:idle_timeout` ms passed to workers,
+  `:encryption` (`:plaintext`,
   `:prefer_mse`, `:require_mse`) passed to workers, `:transport`
   (`:tcp` default, `:utp`) selecting the paired `:network`/`:sock`
   impls (explicit `:network`/`:sock` still win), effect seams
@@ -157,6 +169,7 @@ defmodule TorrentClient.Coordinator do
       max_peer_failures: Keyword.get(opts, :max_peer_failures, @default_max_peer_failures),
       recv_timeout: Keyword.get(opts, :recv_timeout, 10_000),
       piece_timeout: Keyword.get(opts, :piece_timeout, 30_000),
+      idle_timeout: Keyword.get(opts, :idle_timeout, @default_idle_timeout),
       report_to: Keyword.get(opts, :report_to, nil),
       clock: Keyword.get(opts, :clock, TorrentClient.Clock),
       network: Keyword.get(opts, :network, default_network),
@@ -177,6 +190,7 @@ defmodule TorrentClient.Coordinator do
       missing: %{},
       failures: %{},
       skipped: MapSet.new(),
+      partial: %{},
       stall_count: 0
     }
 
@@ -274,6 +288,35 @@ defmodule TorrentClient.Coordinator do
     {:noreply, note_progress(state)}
   end
 
+  # The worker acknowledges the reuse before serving: until the ack
+  # lands, an idle-timeout death is a quiet drop, not a failure.
+  def handle_info({:assign_accepted, pid, index}, state) do
+    case Map.fetch(state.workers, pid) do
+      {:ok, %{index: ^index} = entry} ->
+        {:noreply, %{state | workers: Map.put(state.workers, pid, %{entry | accepted: true})}}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  # Routing fact, not connection failure: the worker idled itself, so
+  # keep the connection (monitor ref included) and record the miss
+  # for future selections.
+  def handle_info({:piece_missing, pid, index}, state) do
+    case Map.fetch(state.workers, pid) do
+      {:ok, %{peer: peer, assigned_at: assigned_at} = entry} ->
+        emit_failed(state, peer, index, :missing, assigned_at)
+        download = DownloadState.requeue(state.download, index)
+        missing = record_missing(state.missing, peer, index)
+        workers = Map.put(state.workers, pid, %{entry | index: nil})
+        finish_or_exhaust(%{state | download: download, missing: missing, workers: workers})
+
+      :error ->
+        {:noreply, state}
+    end
+  end
+
   # The reporter pid attributes the bytes: endgame duplicates mean
   # several workers can hold one index, and only the reporter did this
   # verify. Unknown pids are supervisor-restarted orphans — their bytes
@@ -287,7 +330,7 @@ defmodule TorrentClient.Coordinator do
           state
           |> complete_piece(index)
           |> forget_failure(peer)
-          |> drop_worker(pid)
+          |> idle_worker(pid)
 
         :error ->
           complete_piece(state, index)
@@ -299,11 +342,12 @@ defmodule TorrentClient.Coordinator do
     finish_or_assign(state)
   end
 
-  # The abnormal DOWN that follows carries the retry decision; the report
-  # itself is only a heads-up.
-  def handle_info({:piece_timeout, index, _missing}, state) do
+  # The abnormal DOWN that follows carries the retry decision, but the
+  # missing blocks published here feed strict priority: the closest to
+  # done retries first rather than starving behind rarer pieces.
+  def handle_info({:piece_timeout, index, missing}, state) do
     Logger.debug("Piece #{index} timed out on its worker")
-    {:noreply, state}
+    {:noreply, %{state | partial: Map.put(state.partial, index, missing)}}
   end
 
   # -- worker exits ----------------------------------------------------------
@@ -313,22 +357,28 @@ defmodule TorrentClient.Coordinator do
       {nil, _} ->
         {:noreply, state}
 
+      # Idle workers hold no assignment: an idle-timeout death (or a
+      # death before the reuse ack lands) drops quietly, never requeues.
+      {%{index: nil}, workers} ->
+        {:noreply, %{state | workers: workers}}
+
       # Untracked pids are supervisor-restarted orphans, already reaped:
       # they emit nothing, since the coordinator never assigned them.
-      {%{peer: peer, index: index, assigned_at: assigned_at}, workers} ->
+      {%{peer: peer, index: index, assigned_at: assigned_at} = entry, workers} ->
         state = %{state | workers: workers}
 
         # Verified :normal exits were already emitted on the completion
         # report (final pieces never produce a DOWN — the coordinator
-        # stops in finish/2 first). Only failures emit here.
-        state =
-          if reason == :normal and verified?(state, index) do
-            forget_failure(state, peer)
-          else
-            fail_assignment(state, peer, index, reason, assigned_at)
-          end
-
-        finish_or_exhaust(state)
+        # stops in finish/2 first). Only failures emit here. A pre-ack
+        # death loses nothing but the assignment: no worker ever served
+        # the piece, so release it back to needed (unless an endgame
+        # duplicate still holds it) and try again instead of stranding
+        # it in-flight with nobody serving it.
+        if reason == :normal and entry[:accepted] == false do
+          state |> release_unacked(index) |> finish_or_exhaust()
+        else
+          state |> resolve_down(peer, index, reason, assigned_at) |> finish_or_exhaust()
+        end
     end
   end
 
@@ -411,6 +461,7 @@ defmodule TorrentClient.Coordinator do
     })
 
     report(state, reason)
+    stop_idle_workers(state)
     {:stop, :normal, state}
   end
 
@@ -431,17 +482,23 @@ defmodule TorrentClient.Coordinator do
     # Losers exit on their own via the cancel just sent; terminating
     # them here would win the race and the Cancel would never reach the
     # wire. Stragglers are reaped by terminate/2 on abnormal stops.
+    # Idle workers hold no Cancel, so stop them outright.
     if state.report_to, do: send(state.report_to, {:torrent_complete, state.info_hash})
+    stop_idle_workers(state)
     {:stop, :normal, state}
   end
 
   defp swarm_exhausted?(state) do
-    map_size(state.workers) == 0 and not DownloadState.complete?(state.download) and
+    busy_count(state) == 0 and not DownloadState.complete?(state.download) and
       next_assignment(state) == :none
   end
 
+  defp busy_count(state) do
+    Enum.count(state.workers, fn {_pid, worker} -> not is_nil(worker.index) end)
+  end
+
   defp try_assign(state) do
-    if map_size(state.workers) < state.max_peers do
+    if busy_count(state) < state.max_peers do
       assign_one(state)
     else
       state
@@ -451,14 +508,52 @@ defmodule TorrentClient.Coordinator do
   defp assign_one(state) do
     case next_assignment(state) do
       {:ok, peer, index, download} ->
-        case start_worker(state, peer, index) do
+        case reuse_idle(state, peer, index) do
           {:ok, state} -> try_assign(%{state | download: download})
-          :error -> state
+          :none -> start_and_assign(state, peer, index, download)
         end
 
       :none ->
         state
     end
+  end
+
+  defp start_and_assign(state, peer, index, download) do
+    case start_worker(state, peer, index) do
+      {:ok, state} -> try_assign(%{state | download: download})
+      :error -> state
+    end
+  end
+
+  # An idle worker holding the piece takes it without a new handshake:
+  # the ack lands before serving, so the assignment is provisional.
+  # The monitor ref survives: the same connection is still watched.
+  defp reuse_idle(state, peer, index) do
+    case idle_worker_pid(state, peer) do
+      nil ->
+        :none
+
+      pid ->
+        send(pid, {:assign_piece, index, Enum.at(state.piece_hashes, index)})
+
+        entry = %{
+          state.workers[pid]
+          | index: index,
+            accepted: false,
+            assigned_at: state.clock.monotonic_ms()
+        }
+
+        {:ok, %{state | workers: Map.put(state.workers, pid, entry)}}
+    end
+  end
+
+  defp idle_worker_pid(state, peer) do
+    key = peer_key(peer)
+
+    Enum.find_value(state.workers, fn
+      {pid, %{peer: p, index: nil}} -> if peer_key(p) == key, do: pid
+      _ -> nil
+    end)
   end
 
   # Piece sources (peers, webseeds, DHT peers alike) route through one
@@ -474,7 +569,8 @@ defmodule TorrentClient.Coordinator do
           peer: peer,
           held: Map.get(state.availability, key),
           missing: Map.get(state.missing, key, MapSet.new()),
-          failures: Map.get(state.failures, key, 0)
+          failures: Map.get(state.failures, key, 0),
+          connected: not is_nil(idle_worker_pid(state, peer))
         }
       end
 
@@ -483,17 +579,20 @@ defmodule TorrentClient.Coordinator do
       skipped: for({:webseed, index} <- state.skipped, into: MapSet.new(), do: index)
     }
 
-    case TorrentClient.PeerSource.select(state.download, peers, webseed) do
+    case PieceScheduler.select(state.download, peers, webseed, state.partial) do
       {:peer, peer, index, download} -> {:ok, peer, index, download}
       {:webseed, index, download} -> {:ok, {:webseed, index}, index, download}
       :none -> :none
     end
   end
 
+  # Idle-connected peers are assignable (their handshake is already
+  # sunk); only busy peers and skipped ones are excluded.
   defp idle_peers(state) do
     busy =
       state.workers
       |> Map.values()
+      |> Enum.reject(&is_nil(&1.index))
       |> Enum.map(fn %{peer: peer} -> peer_key(peer) end)
       |> MapSet.new()
 
@@ -547,6 +646,8 @@ defmodule TorrentClient.Coordinator do
       clock: state.clock,
       recv_timeout: state.recv_timeout,
       piece_timeout: state.piece_timeout,
+      progress_gap_ms: progress_gap_ms(state),
+      idle_timeout: state.idle_timeout,
       max_inflight: state.max_inflight,
       encryption: state.encryption,
       report_to: self()
@@ -561,6 +662,7 @@ defmodule TorrentClient.Coordinator do
            peer: peer,
            index: index,
            ref: ref,
+           accepted: true,
            assigned_at: state.clock.monotonic_ms()
          })}
 
@@ -583,7 +685,8 @@ defmodule TorrentClient.Coordinator do
   defp verified?(state, index), do: MapSet.member?(state.download.verified, index)
 
   defp complete_piece(state, index) do
-    state = %{state | download: DownloadState.complete(state.download, index)}
+    partial = Map.delete(state.partial, index)
+    state = %{state | download: DownloadState.complete(state.download, index), partial: partial}
     save_resume(state)
     state
   end
@@ -616,24 +719,50 @@ defmodule TorrentClient.Coordinator do
     Map.get(info, :"piece length") || Map.get(info, "piece length")
   end
 
+  # An assigned-but-unacknowledged piece has no worker serving it: hand
+  # it back unless a busy endgame duplicate still does.
+  # Progress reports stay fresher than half the stall budget: slow
+  # trickles report on a time bound, so the watchdog never mistakes a
+  # slow peer for a stalled one even with sub-second budgets.
+  defp progress_gap_ms(state) do
+    min(@progress_gap_default_ms, div(state.watchdog_timeout, 2))
+  end
+
+  defp release_unacked(state, index) do
+    if Enum.any?(state.workers, fn {_pid, worker} -> worker.index == index end) do
+      state
+    else
+      %{state | download: DownloadState.requeue(state.download, index)}
+    end
+  end
+
+  defp resolve_down(state, peer, index, reason, assigned_at) do
+    if reason == :normal and verified?(state, index) do
+      forget_failure(state, peer)
+    else
+      fail_assignment(state, peer, index, reason, assigned_at)
+    end
+  end
+
+  defp record_missing(missing, peer, index) do
+    Map.update(missing, peer_key(peer), MapSet.new([index]), &MapSet.put(&1, index))
+  end
+
   defp fail_assignment(state, peer, index, :normal, assigned_at) do
     # A :normal exit for an unverified piece means the peer lacks it:
     # verified exits never reach here (the caller forgets them above),
-    # so this always records missing and requeues.
+    # so this always records missing and requeues unless an endgame
+    # duplicate still holds the piece.
     emit_failed(state, peer, index, :normal, assigned_at)
-    state = %{state | download: DownloadState.requeue(state.download, index)}
-
-    %{
-      state
-      | missing:
-          Map.update(state.missing, peer_key(peer), MapSet.new([index]), &MapSet.put(&1, index))
-    }
+    missing = record_missing(state.missing, peer, index)
+    %{state | missing: missing} |> release_unacked(index)
   end
 
   defp fail_assignment(state, peer, index, reason, assigned_at) do
     emit_failed(state, peer, index, reason, assigned_at)
     failures = Map.update(state.failures, peer_key(peer), 1, &(&1 + 1))
-    state = %{state | failures: failures, download: DownloadState.requeue(state.download, index)}
+    state = %{state | failures: failures}
+    state = release_unacked(state, index)
 
     if Map.fetch!(failures, peer_key(peer)) >= state.max_peer_failures do
       Logger.warning("Skipping peer #{inspect(peer_key(peer))} after repeated failures")
@@ -649,7 +778,17 @@ defmodule TorrentClient.Coordinator do
     %{state | failures: Map.delete(state.failures, peer_key(peer))}
   end
 
-  defp drop_worker(state, pid), do: %{state | workers: Map.delete(state.workers, pid)}
+  defp idle_worker(state, pid) do
+    %{state | workers: Map.update!(state.workers, pid, &%{&1 | index: nil})}
+  end
+
+  # Terminal paths must not strand open connections under the sibling
+  # supervisor: busy workers exit on their own (Cancel on the wire),
+  # idle ones would linger until the next sweep, so stop them here.
+  defp stop_idle_workers(state) do
+    for {pid, %{index: nil}} <- state.workers, do: stop_worker(state, pid)
+    :ok
+  end
 
   # Piece latency runs assignment to report through the coordinator's
   # clock, so frozen test clocks give exact durations.
@@ -777,7 +916,10 @@ defmodule TorrentClient.Coordinator do
 
     download =
       Enum.reduce(pids, state.download, fn pid, download ->
-        DownloadState.requeue(download, state.workers[pid].index)
+        case state.workers[pid].index do
+          nil -> download
+          index -> DownloadState.requeue(download, index)
+        end
       end)
 
     for pid <- pids, do: stop_worker(state, pid)

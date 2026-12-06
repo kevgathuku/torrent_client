@@ -51,6 +51,45 @@ defmodule UtpSocketTest do
     send(peer, {:close})
   end
 
+  test "zero-count recv polls without waiting or consuming" do
+    # The peer worker's idle poll relies on this: an open but drained
+    # socket returns an empty binary at once, buffered bytes flush
+    # without consuming the stream, and a closed socket reports closed
+    # instead of hanging.
+    parent = self()
+    {peer, port} = UtpPeer.start(parent)
+    {:ok, pid} = UtpSocket.connect({127, 0, 0, 1}, port, [])
+    assert_receive {:peer_syn, _conn, 1}, 2_000
+
+    assert {:ok, <<>>} = UtpSocket.recv(pid, 0, 0)
+
+    send(peer, {:send_bytes, "hello"})
+    assert {:ok, "hello"} = poll_zero(pid)
+    assert {:ok, <<>>} = UtpSocket.recv(pid, 0, 0)
+
+    send(peer, {:send_fin})
+    assert_eventually(fn -> UtpSocket.recv(pid, 0, 0) == {:error, :closed} end)
+    :ok = UtpSocket.close(pid)
+    send(peer, {:close})
+  end
+
+  defp poll_zero(pid, deadline \\ nil) do
+    deadline = deadline || System.monotonic_time(:millisecond) + 3_000
+
+    case UtpSocket.recv(pid, 0, 0) do
+      {:ok, <<>>} ->
+        if System.monotonic_time(:millisecond) < deadline do
+          Process.sleep(20)
+          poll_zero(pid, deadline)
+        else
+          {:error, :timeout}
+        end
+
+      other ->
+        other
+    end
+  end
+
   test "connect fails closed with no responder" do
     {:ok, udp} = :gen_udp.open(0, [:binary])
     {:ok, port} = :inet.port(udp)

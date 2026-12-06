@@ -298,6 +298,8 @@ defmodule PeerWorkerTest do
         )
       )
 
+    assert Process.alive?(pid)
+    GenServer.stop(pid, :normal)
     assert_receive {:EXIT, ^pid, :normal}, 8_000
     # The failed first connection is released, not leaked behind the retry.
     assert_receive {:sock_closed, ^sock1}, 1_000
@@ -313,7 +315,7 @@ defmodule PeerWorkerTest do
              )
   end
 
-  test "downloads, verifies and writes one piece, then stops normally", ctx do
+  test "downloads, verifies and writes one piece, then idles on the connection", ctx do
     info_hash = :crypto.strong_rand_bytes(20)
     parent = self()
     {listen, port} = listen!()
@@ -337,6 +339,8 @@ defmodule PeerWorkerTest do
     Process.flag(:trap_exit, true)
     {:ok, pid} = PeerWorker.start_link(worker_opts(ctx, info_hash, port))
 
+    assert Process.alive?(pid)
+    GenServer.stop(pid, :normal)
     assert_receive {:EXIT, ^pid, :normal}, 5_000
     assert_receive :seed_done, 5_000
     assert {:ok, ctx.data} == Disk.read_piece(ctx.base, ctx.info, 0)
@@ -512,8 +516,15 @@ defmodule PeerWorkerTest do
     end)
 
     Process.flag(:trap_exit, true)
-    {:ok, pid} = PeerWorker.start_link(worker_opts(ctx, info_hash, port))
 
+    {:ok, pid} =
+      PeerWorker.start_link(worker_opts(ctx, info_hash, port, report_to: parent))
+
+    # A seen bitfield proving the miss is a routing fact, not a dropped
+    # connection: the worker reports it and idles for the next piece.
+    assert_receive {:piece_missing, ^pid, 0}, 5_000
+    assert Process.alive?(pid)
+    GenServer.stop(pid, :normal)
     assert_receive {:EXIT, ^pid, :normal}, 5_000
     assert_receive :closed_clean, 5_000
   end
@@ -621,6 +632,8 @@ defmodule PeerWorkerTest do
 
     {:ok, pid} = PeerWorker.start_link(opts)
 
+    assert Process.alive?(pid)
+    GenServer.stop(pid, :normal)
     assert_receive {:EXIT, ^pid, :normal}, 5_000
     assert_receive :seed_done, 5_000
     assert {:ok, data} == TorrentClient.Disk.read_piece(ctx.base, info, 0)
@@ -659,8 +672,10 @@ defmodule PeerWorkerTest do
     Process.flag(:trap_exit, true)
     {:ok, pid} = PeerWorker.start_link(worker_opts(ctx, info_hash, port))
 
-    assert_receive {:EXIT, ^pid, :normal}, 5_000
     refute_receive :severed, 500
+    assert Process.alive?(pid)
+    GenServer.stop(pid, :normal)
+    assert_receive {:EXIT, ^pid, :normal}, 5_000
     assert {:ok, ctx.data} == TorrentClient.Disk.read_piece(ctx.base, ctx.info, 0)
   end
 
@@ -744,8 +759,10 @@ defmodule PeerWorkerTest do
 
     {:ok, pid} = PeerWorker.start_link(opts)
 
-    assert_receive {:EXIT, ^pid, :normal}, 5_000
     assert_receive {:resent, 10}, 5_000
+    assert Process.alive?(pid)
+    GenServer.stop(pid, :normal)
+    assert_receive {:EXIT, ^pid, :normal}, 5_000
     assert {:ok, data} == TorrentClient.Disk.read_piece(ctx.base, info, 0)
   end
 
@@ -801,6 +818,8 @@ defmodule PeerWorkerTest do
       assert MapSet.member?(set, 0)
       assert_receive {:block_progress, 0}, 5_000
       assert_receive {:piece_complete, ^pid, 0}, 5_000
+      assert Process.alive?(pid)
+      GenServer.stop(pid, :normal)
       assert_receive {:EXIT, ^pid, :normal}, 5_000
       assert {:ok, data} == Disk.read_piece(ctx.base, info, 0)
     end
@@ -837,6 +856,8 @@ defmodule PeerWorkerTest do
 
       assert_receive {:availability, ^pid, set}, 5_000
       assert MapSet.member?(set, 0)
+      assert Process.alive?(pid)
+      GenServer.stop(pid, :normal)
       assert_receive {:EXIT, ^pid, :normal}, 5_000
     end
 
@@ -951,6 +972,8 @@ defmodule PeerWorkerTest do
       assert_receive :at_gate, 1_000
       send(pid, {:cancel_piece, 99})
       send(pid, :go)
+      assert Process.alive?(pid)
+      GenServer.stop(pid, :normal)
       assert_receive {:EXIT, ^pid, :normal}, 1_000
       assert {:ok, ctx.data} == Disk.read_piece(ctx.base, ctx.info, 0)
     end
@@ -1096,17 +1119,18 @@ defmodule PeerWorkerTest do
     assert_requests([0, 16_384, 32_768, 49_152, 65_536])
     # After the timeout only two go out (5 halved to 2): the worker
     # continues instead of stopping.
+    # Progress batches on the first block and every fourth: receipts 1
+    # and 4 report, the rest stay quiet while the pipeline adapts.
     assert_requests([0, 16_384])
     assert_receive {:block_progress, 0}, 1_000
     assert_requests([32_768])
-    assert_receive {:block_progress, 0}, 1_000
     # Two sustained receipts regrow the depth to 3, so two go out at
     # once again — additive increase paying off mid-piece.
     assert_requests([49_152, 65_536])
     assert_receive {:block_progress, 0}, 1_000
-    assert_receive {:block_progress, 0}, 1_000
-    assert_receive {:block_progress, 0}, 1_000
     assert_receive {:piece_complete, ^pid, 0}, 1_000
+    assert Process.alive?(pid)
+    GenServer.stop(pid, :normal)
     assert_receive {:EXIT, ^pid, :normal}, 1_000
     assert {:ok, data} == Disk.read_piece(ctx.base, info, 0)
     Process.flag(:trap_exit, false)
@@ -1189,7 +1213,8 @@ defmodule PeerWorkerTest do
         )
       )
 
-    assert_receive {:block_progress, 0}, 1_000
+    # Two receipts, one batched report: only the first-block liveness
+    # signal fires below the batch cadence.
     assert_receive {:block_progress, 0}, 1_000
     assert_receive {:piece_timeout, 0, _missing}, 5_000
     assert_receive {:EXIT, ^pid, {:piece_timeout, 0, _}}, 5_000
@@ -1285,15 +1310,947 @@ defmodule PeerWorkerTest do
 
     for _ <- 1..3, do: assert_receive({:sock_sent, _}, 1_000)
     assert_requests(Enum.take(begins, 5))
-    for _ <- 1..5, do: assert_receive({:block_progress, 0}, 1_000)
+    # Batched progress follows the receipt prefixes: reports land on
+    # receipts 1 and 4, then 8, then 12 and 16 — early arrivals just
+    # queue, so the per-phase counts hold however fast the loopback is.
+    for _ <- 1..2, do: assert_receive({:block_progress, 0}, 1_000)
     assert_requests(Enum.slice(begins, 5, 6))
-    for _ <- 1..6, do: assert_receive({:block_progress, 0}, 1_000)
+    assert_receive {:block_progress, 0}, 1_000
     assert_requests(Enum.slice(begins, 11, 7))
-    for _ <- 1..7, do: assert_receive({:block_progress, 0}, 1_000)
+    for _ <- 1..2, do: assert_receive({:block_progress, 0}, 1_000)
     assert_receive {:piece_complete, ^pid, 0}, 1_000
+    assert Process.alive?(pid)
+    GenServer.stop(pid, :normal)
     assert_receive {:EXIT, ^pid, :normal}, 1_000
     assert {:ok, data} == Disk.read_piece(ctx.base, info, 0)
     Process.flag(:trap_exit, false)
+  end
+
+  test "serves a second piece on the same connection without a new handshake", ctx do
+    # The ticket's acceptance criterion at unit scale: two pieces, one
+    # handshake. The fake accepts exactly once (the listen socket closes
+    # after that), serves both pieces, and the worker must complete both
+    # without ever redialing.
+    piece_length = 16_384
+    info = %{:"piece length" => piece_length, name: "two.bin", length: 2 * piece_length}
+    :ok = TorrentClient.Disk.init_layout(ctx.base, info)
+    data = for _ <- 1..2, do: :crypto.strong_rand_bytes(piece_length)
+    hashes = Enum.map(data, &:crypto.hash(:sha, &1))
+    info_hash = :crypto.strong_rand_bytes(20)
+    parent = self()
+    {listen, port} = listen!()
+
+    spawn(fn ->
+      {:ok, sock} = :gen_tcp.accept(listen, 5_000)
+      :gen_tcp.close(listen)
+      {:ok, bytes} = :gen_tcp.recv(sock, 68, 5_000)
+      {:ok, %Handshake{info_hash: ^info_hash}} = Handshake.deserialize(bytes)
+      send(parent, :accepted_once)
+      sock = greet(sock, info_hash, <<0b11000000>>, 2)
+      send_message(sock, %Unchoke{})
+      serve_indexed_piece(sock, 0, Enum.at(data, 0))
+      send(parent, :first_served)
+      serve_indexed_piece(sock, 1, Enum.at(data, 1))
+      send(parent, :second_served)
+      {:error, :closed} = :gen_tcp.recv(sock, 4, 10_000)
+    end)
+
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid} =
+      PeerWorker.start_link(
+        worker_opts(ctx, info_hash, port,
+          info: info,
+          piece_index: 0,
+          piece_hash: Enum.at(hashes, 0),
+          report_to: parent
+        )
+      )
+
+    assert_receive :accepted_once, 5_000
+    assert_receive {:piece_complete, ^pid, 0}, 5_000
+    assert Process.alive?(pid)
+    send(pid, {:assign_piece, 1, Enum.at(hashes, 1)})
+    assert_receive {:assign_accepted, ^pid, 1}, 5_000
+    assert_receive {:piece_complete, ^pid, 1}, 5_000
+    assert Process.alive?(pid)
+    assert_receive :second_served, 5_000
+    refute_received :accepted_once
+    assert {:ok, Enum.at(data, 1)} == Disk.read_piece(ctx.base, info, 1)
+    GenServer.stop(pid, :normal)
+    Process.flag(:trap_exit, false)
+  end
+
+  test "owner death closes the connection instead of orphaning it", ctx do
+    # A coordinator that stops (finish, give-up, crash) must take its
+    # workers with it: an idle worker would otherwise hold its socket
+    # open forever with nobody left to assign it.
+    info = %{:"piece length" => 16_384, name: "orphan.bin", length: 16_384}
+    :ok = TorrentClient.Disk.init_layout(ctx.base, info)
+    data = :crypto.strong_rand_bytes(16_384)
+    hash = :crypto.hash(:sha, data)
+    info_hash = :crypto.strong_rand_bytes(20)
+    parent = self()
+    {listen, port} = listen!()
+
+    spawn(fn ->
+      sock = listen |> accept_handshake(info_hash) |> greet(info_hash)
+      send_message(sock, %Unchoke{})
+      {:ok, %Request{index: 0, begin: 0, length: 16_384}, <<>>} = recv_frame(sock)
+      send_message(sock, %Piece{index: 0, begin: 0, block: data})
+      {:error, :closed} = :gen_tcp.recv(sock, 4, 10_000)
+      send(parent, :orphan_closed)
+    end)
+
+    # The owner forwards reports so the test observes the same stream
+    # a coordinator would; killing it later simulates owner death.
+    test = self()
+    owner = spawn(fn -> forward_loop(test) end)
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid} =
+      PeerWorker.start_link(
+        worker_opts(ctx, info_hash, port,
+          info: info,
+          piece_hash: hash,
+          report_to: owner
+        )
+      )
+
+    assert_receive {:piece_complete, ^pid, 0}, 5_000
+    Process.exit(owner, :kill)
+    assert_receive {:EXIT, ^pid, :normal}, 5_000
+    assert_receive :orphan_closed, 5_000
+    Process.flag(:trap_exit, false)
+  end
+
+  test "an idle worker closes its connection past the idle timeout", ctx do
+    info = %{:"piece length" => 16_384, name: "idle.bin", length: 16_384}
+    :ok = TorrentClient.Disk.init_layout(ctx.base, info)
+    data = :crypto.strong_rand_bytes(16_384)
+    hash = :crypto.hash(:sha, data)
+    info_hash = :crypto.strong_rand_bytes(20)
+    parent = self()
+    {listen, port} = listen!()
+
+    spawn(fn ->
+      sock = listen |> accept_handshake(info_hash) |> greet(info_hash)
+      send_message(sock, %Unchoke{})
+      {:ok, %Request{index: 0, begin: 0, length: 16_384}, <<>>} = recv_frame(sock)
+      send_message(sock, %Piece{index: 0, begin: 0, block: data})
+      {:error, :closed} = :gen_tcp.recv(sock, 4, 10_000)
+      send(parent, :idle_closed)
+    end)
+
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid} =
+      PeerWorker.start_link(
+        worker_opts(ctx, info_hash, port,
+          info: info,
+          piece_hash: hash,
+          idle_timeout: 200,
+          report_to: parent
+        )
+      )
+
+    assert_receive {:piece_complete, ^pid, 0}, 5_000
+    assert_receive {:EXIT, ^pid, :normal}, 5_000
+    assert_receive :idle_closed, 5_000
+    Process.flag(:trap_exit, false)
+  end
+
+  test "a silent reused piece trips the first-byte deadline after one request", ctx do
+    # The receipt count restarts per assignment: piece 0 completes (one
+    # receipt), piece 1 stays silent, and the worker gives up fast
+    # instead of re-requesting through the full piece deadline. Request
+    # count is the observable: every timeout re-requests, so a reset
+    # count gives up after exactly one request while a stale count needs
+    # three timeouts (and three requests) to conclude the peer is dead.
+    info = %{:"piece length" => 16_384, name: "quiet.bin", length: 2 * 16_384}
+    :ok = TorrentClient.Disk.init_layout(ctx.base, info)
+    data = for _ <- 1..2, do: :crypto.strong_rand_bytes(16_384)
+    hashes = Enum.map(data, &:crypto.hash(:sha, &1))
+    info_hash = :crypto.strong_rand_bytes(20)
+    parent = self()
+    {listen, port} = listen!()
+
+    spawn(fn ->
+      {:ok, sock} = :gen_tcp.accept(listen, 5_000)
+      {:ok, bytes} = :gen_tcp.recv(sock, 68, 5_000)
+      {:ok, %Handshake{info_hash: ^info_hash}} = Handshake.deserialize(bytes)
+      :ok = :gen_tcp.send(sock, Handshake.init(info_hash, @fake_id) |> Handshake.serialize())
+      {:ok, %Interested{}, <<>>} = recv_frame(sock)
+      {:ok, %Unchoke{}, <<>>} = recv_frame(sock)
+      send_message(sock, %Bitfield{bits: <<0b11000000>>})
+      send_message(sock, %Unchoke{})
+      {:ok, %Request{index: 0, begin: 0, length: 16_384}, <<>>} = recv_frame(sock)
+      send_message(sock, %Piece{index: 0, begin: 0, block: Enum.at(data, 0)})
+      # Piece 1: count requests, never answer, until the close.
+      count_requests(sock, parent, 0)
+    end)
+
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid} =
+      PeerWorker.start_link(
+        worker_opts(ctx, info_hash, port,
+          info: info,
+          piece_index: 0,
+          piece_hash: Enum.at(hashes, 0),
+          first_byte_timeout: 200,
+          piece_timeout: 60_000,
+          report_to: parent
+        )
+      )
+
+    assert_receive {:piece_complete, ^pid, 0}, 5_000
+    send(pid, {:assign_piece, 1, Enum.at(hashes, 1)})
+    assert_receive {:assign_accepted, ^pid, 1}, 5_000
+    assert_receive {:piece_timeout, 1, _missing}, 15_000
+    assert_receive {:EXIT, ^pid, {:piece_timeout, 1, _}}, 5_000
+    # Exactly one request went out: a stale count would have re-requested
+    # twice more before the third consecutive timeout gave up.
+    assert_receive {:requests, 1}, 5_000
+    refute_receive {:requests, 2}, 500
+    Process.flag(:trap_exit, false)
+  end
+
+  test "a payload timeout after a consumed header fails the piece fast", ctx do
+    # Header consumed, payload stalls: the stream is desynchronized, so
+    # retrying the frame would misparse payload bytes as a header. The
+    # worker must give up (publishing missing for requeue) instead of
+    # re-requesting on the dead stream.
+    info = %{:"piece length" => 16_384, name: "desync.bin", length: 16_384}
+    :ok = TorrentClient.Disk.init_layout(ctx.base, info)
+    data = :crypto.strong_rand_bytes(16_384)
+    hash = :crypto.hash(:sha, data)
+    info_hash = :crypto.strong_rand_bytes(20)
+    parent = self()
+    peer_hs = Handshake.init(info_hash, @fake_id) |> Handshake.serialize()
+
+    {:ok, frame} = PeerMessage.encode(%Piece{index: 0, begin: 0, block: data})
+    <<len::32-big, _payload::binary>> = frame
+
+    {:ok, script} =
+      ScriptSock.start(
+        [
+          :ok,
+          {:ok, peer_hs},
+          :ok,
+          :ok,
+          {:ok, <<0, 0, 0, 2>>},
+          {:ok, <<5, 0b10000000>>},
+          {:ok, <<0, 0, 0, 1>>},
+          {:ok, <<1>>},
+          :ok,
+          {:ok, <<len::32-big>>},
+          {:error, :timeout}
+        ],
+        parent
+      )
+
+    expect(TorrentClient.NetworkMock, :connect, fn _peer -> {:ok, script} end)
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid} =
+      PeerWorker.start_link(
+        worker_opts(ctx, info_hash, 1,
+          network: TorrentClient.NetworkMock,
+          sock: ScriptSock,
+          report_to: parent,
+          info: info,
+          piece_hash: hash
+        )
+      )
+
+    assert_receive {:piece_timeout, 0, [{0, 16_384}]}, 5_000
+    assert_receive {:EXIT, ^pid, {:piece_timeout, 0, _}}, 5_000
+    Process.flag(:trap_exit, false)
+  end
+
+  test "a stale key survives one out-of-order completion", ctx do
+    # Pieces finish 1 then 0 — rarest-first rarely finishes sequentially —
+    # so the stale key for 1 must survive piece 0 going idle. A late
+    # duplicate for 1 arriving during piece 2 still drops instead of
+    # killing the worker.
+    info = %{:"piece length" => 16_384, name: "ooo.bin", length: 3 * 16_384}
+    :ok = TorrentClient.Disk.init_layout(ctx.base, info)
+    data = for _ <- 1..3, do: :crypto.strong_rand_bytes(16_384)
+    hashes = Enum.map(data, &:crypto.hash(:sha, &1))
+    info_hash = :crypto.strong_rand_bytes(20)
+    parent = self()
+    peer_hs = Handshake.init(info_hash, @fake_id) |> Handshake.serialize()
+
+    frames =
+      for {bytes, index} <- Enum.with_index(data) do
+        {:ok, frame} = PeerMessage.encode(%Piece{index: index, begin: 0, block: bytes})
+        <<len::32-big, payload::binary>> = frame
+        {{:ok, <<len::32-big>>}, {:ok, payload}}
+      end
+
+    [{l1, pay1}, {l0, pay0}, {l2, pay2}] = [
+      Enum.at(frames, 1),
+      Enum.at(frames, 0),
+      Enum.at(frames, 2)
+    ]
+
+    {:ok, script} =
+      ScriptSock.start(
+        [
+          :ok,
+          {:ok, peer_hs},
+          :ok,
+          :ok,
+          {:ok, <<0, 0, 0, 2>>},
+          {:ok, <<5, 0b11100000>>},
+          {:ok, <<0, 0, 0, 1>>},
+          {:ok, <<1>>},
+          :ok,
+          {:error, :timeout},
+          :ok,
+          l1,
+          pay1,
+          :ok,
+          l0,
+          pay0,
+          :ok,
+          l1,
+          pay1,
+          l2,
+          pay2
+        ],
+        parent
+      )
+
+    expect(TorrentClient.NetworkMock, :connect, fn _peer -> {:ok, script} end)
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid} =
+      PeerWorker.start_link(
+        worker_opts(ctx, info_hash, 1,
+          network: TorrentClient.NetworkMock,
+          sock: ScriptSock,
+          report_to: parent,
+          info: info,
+          piece_index: 1,
+          piece_hash: Enum.at(hashes, 1)
+        )
+      )
+
+    assert_receive {:piece_complete, ^pid, 1}, 5_000
+    send(pid, {:assign_piece, 0, Enum.at(hashes, 0)})
+    assert_receive {:assign_accepted, ^pid, 0}, 5_000
+    assert_receive {:piece_complete, ^pid, 0}, 5_000
+    send(pid, {:assign_piece, 2, Enum.at(hashes, 2)})
+    assert_receive {:assign_accepted, ^pid, 2}, 5_000
+    assert_receive {:piece_complete, ^pid, 2}, 5_000
+    assert Process.alive?(pid)
+    GenServer.stop(pid, :normal)
+    assert_receive {:EXIT, ^pid, :normal}, 5_000
+    Process.flag(:trap_exit, false)
+  end
+
+  test "an idle frame larger than any legit message stops the worker", ctx do
+    # A declared 64 MiB frame is a memory-exhaustion probe: drop the
+    # connection instead of retaining the dribble.
+    info = %{:"piece length" => 16_384, name: "huge.bin", length: 16_384}
+    :ok = TorrentClient.Disk.init_layout(ctx.base, info)
+    data = :crypto.strong_rand_bytes(16_384)
+    hash = :crypto.hash(:sha, data)
+    info_hash = :crypto.strong_rand_bytes(20)
+    parent = self()
+    peer_hs = Handshake.init(info_hash, @fake_id) |> Handshake.serialize()
+
+    {:ok, b0} = PeerMessage.encode(%Piece{index: 0, begin: 0, block: data})
+    <<l0::32-big, pay0::binary>> = b0
+
+    {:ok, script} =
+      ScriptSock.start(
+        [
+          :ok,
+          {:ok, peer_hs},
+          :ok,
+          :ok,
+          {:ok, <<0, 0, 0, 2>>},
+          {:ok, <<5, 0b10000000>>},
+          {:ok, <<0, 0, 0, 1>>},
+          {:ok, <<1>>},
+          :ok,
+          {:ok, <<l0::32-big>>},
+          {:ok, pay0},
+          {:ok, <<100_000_000::32-big, 0::64>>}
+        ],
+        parent
+      )
+
+    expect(TorrentClient.NetworkMock, :connect, fn _peer -> {:ok, script} end)
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid} =
+      PeerWorker.start_link(
+        worker_opts(ctx, info_hash, 1,
+          network: TorrentClient.NetworkMock,
+          sock: ScriptSock,
+          report_to: parent,
+          info: info,
+          piece_hash: hash
+        )
+      )
+
+    assert_receive {:piece_complete, ^pid, 0}, 5_000
+    assert_receive {:EXIT, ^pid, :oversize_frame}, 5_000
+    Process.flag(:trap_exit, false)
+  end
+
+  test "a configured progress gap reports slow blocks promptly", ctx do
+    # The coordinator derives the gap from its watchdog budget (half
+    # the stall timeout), so sub-second budgets still see slow
+    # trickles: blocks 300 ms apart with a 250 ms gap report each
+    # receipt, where count-only batching would report just the first.
+    info = %{:"piece length" => 32_768, name: "gap.bin", length: 32_768}
+    :ok = TorrentClient.Disk.init_layout(ctx.base, info)
+    data = :crypto.strong_rand_bytes(2 * 16_384)
+    hash = :crypto.hash(:sha, data)
+    info_hash = :crypto.strong_rand_bytes(20)
+    parent = self()
+    peer_hs = Handshake.init(info_hash, @fake_id) |> Handshake.serialize()
+
+    {:ok, f0} =
+      PeerMessage.encode(%Piece{index: 0, begin: 0, block: binary_part(data, 0, 16_384)})
+
+    <<fl0::32-big, fpay0::binary>> = f0
+
+    {:ok, f1} =
+      PeerMessage.encode(%Piece{
+        index: 0,
+        begin: 16_384,
+        block: binary_part(data, 16_384, 16_384)
+      })
+
+    <<fl1::32-big, fpay1::binary>> = f1
+
+    {:ok, script} =
+      ScriptSock.start(
+        [
+          :ok,
+          {:ok, peer_hs},
+          :ok,
+          :ok,
+          {:ok, <<0, 0, 0, 2>>},
+          {:ok, <<5, 0b10000000>>},
+          {:ok, <<0, 0, 0, 1>>},
+          {:ok, <<1>>},
+          :ok,
+          :ok,
+          fn ->
+            Process.sleep(300)
+            {:ok, <<fl0::32-big>>}
+          end,
+          {:ok, fpay0},
+          fn ->
+            Process.sleep(300)
+            {:ok, <<fl1::32-big>>}
+          end,
+          {:ok, fpay1}
+        ],
+        parent
+      )
+
+    expect(TorrentClient.NetworkMock, :connect, fn _peer -> {:ok, script} end)
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid} =
+      PeerWorker.start_link(
+        worker_opts(ctx, info_hash, 1,
+          network: TorrentClient.NetworkMock,
+          sock: ScriptSock,
+          report_to: parent,
+          info: info,
+          piece_hash: hash,
+          progress_gap_ms: 250,
+          recv_timeout: 10_000
+        )
+      )
+
+    assert_receive {:block_progress, 0}, 5_000
+    assert_receive {:block_progress, 0}, 5_000
+    assert_receive {:piece_complete, ^pid, 0}, 5_000
+    Process.flag(:trap_exit, false)
+  end
+
+  test "a complete oversize bitfield stops the worker", ctx do
+    # The length guard runs before the completeness branch: a complete
+    # 30 000-byte bitfield for a one-piece torrent must drop the
+    # connection, not reach the decoder and be retained.
+    info = %{:"piece length" => 16_384, name: "bigbf.bin", length: 16_384}
+    :ok = TorrentClient.Disk.init_layout(ctx.base, info)
+    data = :crypto.strong_rand_bytes(16_384)
+    hash = :crypto.hash(:sha, data)
+    info_hash = :crypto.strong_rand_bytes(20)
+    parent = self()
+    peer_hs = Handshake.init(info_hash, @fake_id) |> Handshake.serialize()
+
+    {:ok, b0} = PeerMessage.encode(%Piece{index: 0, begin: 0, block: data})
+    <<l0::32-big, pay0::binary>> = b0
+
+    {:ok, script} =
+      ScriptSock.start(
+        [
+          :ok,
+          {:ok, peer_hs},
+          :ok,
+          :ok,
+          {:ok, <<0, 0, 0, 2>>},
+          {:ok, <<5, 0b10000000>>},
+          {:ok, <<0, 0, 0, 1>>},
+          {:ok, <<1>>},
+          :ok,
+          {:ok, <<l0::32-big>>},
+          {:ok, pay0},
+          {:ok, <<30_000::32-big, 5>> <> :binary.copy(<<0>>, 29_999)}
+        ],
+        parent
+      )
+
+    expect(TorrentClient.NetworkMock, :connect, fn _peer -> {:ok, script} end)
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid} =
+      PeerWorker.start_link(
+        worker_opts(ctx, info_hash, 1,
+          network: TorrentClient.NetworkMock,
+          sock: ScriptSock,
+          report_to: parent,
+          info: info,
+          piece_hash: hash
+        )
+      )
+
+    assert_receive {:piece_complete, ^pid, 0}, 5_000
+    assert_receive {:EXIT, ^pid, :oversize_frame}, 5_000
+    Process.flag(:trap_exit, false)
+  end
+
+  defp count_requests(sock, parent, n) do
+    case recv_frame(sock) do
+      {:ok, %Request{}, <<>>} ->
+        send(parent, {:requests, n + 1})
+        count_requests(sock, parent, n + 1)
+
+      {:error, _} ->
+        :ok
+    end
+  end
+
+  test "a frame fragmented across idle and assign stays framed", ctx do
+    # The idle poll may read half a frame; assignment must not discard
+    # it. Here a 9-byte Have arrives as 6 bytes mid-idle and the rest
+    # with the next piece: the worker must reassemble the Have (proving
+    # availability) and complete the piece instead of misparsing the
+    # suffix as a length prefix.
+    info = %{:"piece length" => 16_384, name: "frag.bin", length: 2 * 16_384}
+    :ok = TorrentClient.Disk.init_layout(ctx.base, info)
+    data = for _ <- 1..2, do: :crypto.strong_rand_bytes(16_384)
+    hashes = Enum.map(data, &:crypto.hash(:sha, &1))
+    info_hash = :crypto.strong_rand_bytes(20)
+    parent = self()
+    {listen, port} = listen!()
+
+    {:ok, have} = PeerMessage.encode(%Have{index: 1})
+    <<part::binary-size(6), rest::binary>> = have
+
+    spawn(fn ->
+      sock = listen |> accept_handshake(info_hash) |> greet(info_hash, <<0b11000000>>, 2)
+      send_message(sock, %Unchoke{})
+      {:ok, %Request{index: 0, begin: 0, length: 16_384}, <<>>} = recv_frame(sock)
+      send_message(sock, %Piece{index: 0, begin: 0, block: Enum.at(data, 0)})
+      # The worker idles after piece 0; the poll below runs on its 1s
+      # cadence, so a short sleep guarantees the fragment lands first.
+      Process.sleep(500)
+      :ok = :gen_tcp.send(sock, part)
+      {:ok, %Request{index: 1, begin: 0, length: 16_384}, <<>>} = recv_frame(sock)
+      :ok = :gen_tcp.send(sock, rest)
+      send_message(sock, %Piece{index: 1, begin: 0, block: Enum.at(data, 1)})
+      {:error, :closed} = :gen_tcp.recv(sock, 4, 10_000)
+      send(parent, :frag_done)
+    end)
+
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid} =
+      PeerWorker.start_link(
+        worker_opts(ctx, info_hash, port,
+          info: info,
+          piece_index: 0,
+          piece_hash: Enum.at(hashes, 0),
+          report_to: parent
+        )
+      )
+
+    assert_receive {:piece_complete, ^pid, 0}, 5_000
+    # Consume the initial bitfield report: the availability asserted
+    # after reassignment must come from the reassembled Have, or the
+    # test would pass with idle_buf broken.
+    assert_receive {:availability, ^pid, initial}, 5_000
+    assert MapSet.equal?(initial, MapSet.new([0, 1]))
+    # The poll must have buffered the fragment before reassigning —
+    # otherwise the active read would consume it straight from the
+    # socket and the test would prove nothing about idle_buf.
+    wait_idle_buffered(pid, part)
+    send(pid, {:assign_piece, 1, Enum.at(hashes, 1)})
+    assert_receive {:assign_accepted, ^pid, 1}, 5_000
+    assert_receive {:availability, ^pid, set}, 5_000
+    assert MapSet.member?(set, 1)
+    assert_receive {:piece_complete, ^pid, 1}, 5_000
+    assert Process.alive?(pid)
+    GenServer.stop(pid, :normal)
+    assert_receive {:EXIT, ^pid, :normal}, 5_000
+    assert_receive :frag_done, 5_000
+    Process.flag(:trap_exit, false)
+  end
+
+  defp wait_idle_buffered(pid, part, tries \\ 50)
+
+  defp wait_idle_buffered(_pid, _part, 0), do: flunk("idle poll never buffered the fragment")
+
+  defp wait_idle_buffered(pid, part, tries) do
+    if :sys.get_state(pid).idle_buf == part do
+      :ok
+    else
+      Process.sleep(100)
+      wait_idle_buffered(pid, part, tries - 1)
+    end
+  end
+
+  test "a duplicate answer arriving on the next piece is dropped, not fatal", ctx do
+    # Timeout clears in-flight and re-requests; both answers may arrive.
+    # If the duplicate lands after the piece completed and the next piece
+    # started, it must be recognized as a late retry response and dropped
+    # — killing the worker would also fail the innocent next piece.
+    info = %{:"piece length" => 16_384, name: "dup.bin", length: 2 * 16_384}
+    :ok = TorrentClient.Disk.init_layout(ctx.base, info)
+    data = for _ <- 1..2, do: :crypto.strong_rand_bytes(16_384)
+    hashes = Enum.map(data, &:crypto.hash(:sha, &1))
+    info_hash = :crypto.strong_rand_bytes(20)
+    parent = self()
+    peer_hs = Handshake.init(info_hash, @fake_id) |> Handshake.serialize()
+
+    {:ok, b0} =
+      PeerMessage.encode(%Piece{index: 0, begin: 0, block: Enum.at(data, 0)})
+
+    <<l0::32-big, pay0::binary>> = b0
+
+    {:ok, b1} =
+      PeerMessage.encode(%Piece{index: 1, begin: 0, block: Enum.at(data, 1)})
+
+    <<l1::32-big, pay1::binary>> = b1
+
+    {:ok, script} =
+      ScriptSock.start(
+        [
+          :ok,
+          {:ok, peer_hs},
+          :ok,
+          :ok,
+          {:ok, <<0, 0, 0, 2>>},
+          {:ok, <<5, 0b11000000>>},
+          {:ok, <<0, 0, 0, 1>>},
+          {:ok, <<1>>},
+          :ok,
+          {:error, :timeout},
+          :ok,
+          {:ok, <<l0::32-big>>},
+          {:ok, pay0},
+          # The duplicate arrives while the next piece is served: it
+          # must be consumed after the new request goes out, in wire
+          # order.
+          :ok,
+          {:ok, <<l0::32-big>>},
+          {:ok, pay0},
+          {:ok, <<l1::32-big>>},
+          {:ok, pay1}
+        ],
+        parent
+      )
+
+    expect(TorrentClient.NetworkMock, :connect, fn _peer -> {:ok, script} end)
+
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid} =
+      PeerWorker.start_link(
+        worker_opts(ctx, info_hash, 1,
+          network: TorrentClient.NetworkMock,
+          sock: ScriptSock,
+          report_to: parent,
+          info: info,
+          piece_hash: Enum.at(hashes, 0)
+        )
+      )
+
+    assert_receive {:piece_complete, ^pid, 0}, 5_000
+    assert Process.alive?(pid)
+    send(pid, {:assign_piece, 1, Enum.at(hashes, 1)})
+    assert_receive {:assign_accepted, ^pid, 1}, 5_000
+    assert_receive {:piece_complete, ^pid, 1}, 5_000
+    assert Process.alive?(pid)
+    GenServer.stop(pid, :normal)
+    assert_receive {:EXIT, ^pid, :normal}, 5_000
+    assert {:ok, Enum.at(data, 1)} == Disk.read_piece(ctx.base, info, 1)
+    Process.flag(:trap_exit, false)
+  end
+
+  test "two late duplicates in a row are both dropped", ctx do
+    # The same block times out twice, so three requests go out and three
+    # answers come back: the first completes the piece, the other two
+    # must both drop on the next piece instead of killing the worker on
+    # the second one.
+    info = %{:"piece length" => 16_384, name: "thrice.bin", length: 2 * 16_384}
+    :ok = TorrentClient.Disk.init_layout(ctx.base, info)
+    data = for _ <- 1..2, do: :crypto.strong_rand_bytes(16_384)
+    hashes = Enum.map(data, &:crypto.hash(:sha, &1))
+    info_hash = :crypto.strong_rand_bytes(20)
+    parent = self()
+    peer_hs = Handshake.init(info_hash, @fake_id) |> Handshake.serialize()
+
+    {:ok, b0} =
+      PeerMessage.encode(%Piece{index: 0, begin: 0, block: Enum.at(data, 0)})
+
+    <<l0::32-big, pay0::binary>> = b0
+
+    {:ok, b1} =
+      PeerMessage.encode(%Piece{index: 1, begin: 0, block: Enum.at(data, 1)})
+
+    <<l1::32-big, pay1::binary>> = b1
+
+    {:ok, script} =
+      ScriptSock.start(
+        [
+          :ok,
+          {:ok, peer_hs},
+          :ok,
+          :ok,
+          {:ok, <<0, 0, 0, 2>>},
+          {:ok, <<5, 0b11000000>>},
+          {:ok, <<0, 0, 0, 1>>},
+          {:ok, <<1>>},
+          :ok,
+          {:error, :timeout},
+          :ok,
+          {:error, :timeout},
+          :ok,
+          {:ok, <<l0::32-big>>},
+          {:ok, pay0},
+          :ok,
+          {:ok, <<l0::32-big>>},
+          {:ok, pay0},
+          {:ok, <<l0::32-big>>},
+          {:ok, pay0},
+          {:ok, <<l1::32-big>>},
+          {:ok, pay1}
+        ],
+        parent
+      )
+
+    expect(TorrentClient.NetworkMock, :connect, fn _peer -> {:ok, script} end)
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid} =
+      PeerWorker.start_link(
+        worker_opts(ctx, info_hash, 1,
+          network: TorrentClient.NetworkMock,
+          sock: ScriptSock,
+          report_to: parent,
+          info: info,
+          piece_hash: Enum.at(hashes, 0)
+        )
+      )
+
+    assert_receive {:piece_complete, ^pid, 0}, 5_000
+    assert Process.alive?(pid)
+    send(pid, {:assign_piece, 1, Enum.at(hashes, 1)})
+    assert_receive {:assign_accepted, ^pid, 1}, 5_000
+    assert_receive {:piece_complete, ^pid, 1}, 5_000
+    assert Process.alive?(pid)
+    GenServer.stop(pid, :normal)
+    assert_receive {:EXIT, ^pid, :normal}, 5_000
+    assert {:ok, Enum.at(data, 1)} == Disk.read_piece(ctx.base, info, 1)
+    Process.flag(:trap_exit, false)
+  end
+
+  test "a duplicate from two pieces back is dropped, not fatal", ctx do
+    # An out-of-order peer answers piece 0 only after piece 1 already
+    # completed: the stale key must survive one idle period so the
+    # duplicate drops during piece 2 instead of killing the worker.
+    info = %{:"piece length" => 16_384, name: "skip.bin", length: 3 * 16_384}
+    :ok = TorrentClient.Disk.init_layout(ctx.base, info)
+    data = for _ <- 1..3, do: :crypto.strong_rand_bytes(16_384)
+    hashes = Enum.map(data, &:crypto.hash(:sha, &1))
+    info_hash = :crypto.strong_rand_bytes(20)
+    parent = self()
+    peer_hs = Handshake.init(info_hash, @fake_id) |> Handshake.serialize()
+
+    frames =
+      for {bytes, index} <- Enum.with_index(data) do
+        {:ok, frame} = PeerMessage.encode(%Piece{index: index, begin: 0, block: bytes})
+        <<len::32-big, payload::binary>> = frame
+        {{:ok, <<len::32-big>>}, {:ok, payload}}
+      end
+
+    [{l0, pay0}, {l1, pay1}, {l2, pay2}] = frames
+
+    {:ok, script} =
+      ScriptSock.start(
+        [
+          :ok,
+          {:ok, peer_hs},
+          :ok,
+          :ok,
+          {:ok, <<0, 0, 0, 2>>},
+          {:ok, <<5, 0b11100000>>},
+          {:ok, <<0, 0, 0, 1>>},
+          {:ok, <<1>>},
+          :ok,
+          {:error, :timeout},
+          :ok,
+          l0,
+          pay0,
+          :ok,
+          l1,
+          pay1,
+          :ok,
+          l0,
+          pay0,
+          l2,
+          pay2
+        ],
+        parent
+      )
+
+    expect(TorrentClient.NetworkMock, :connect, fn _peer -> {:ok, script} end)
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid} =
+      PeerWorker.start_link(
+        worker_opts(ctx, info_hash, 1,
+          network: TorrentClient.NetworkMock,
+          sock: ScriptSock,
+          report_to: parent,
+          info: info,
+          piece_hash: Enum.at(hashes, 0)
+        )
+      )
+
+    assert_receive {:piece_complete, ^pid, 0}, 5_000
+    send(pid, {:assign_piece, 1, Enum.at(hashes, 1)})
+    assert_receive {:assign_accepted, ^pid, 1}, 5_000
+    assert_receive {:piece_complete, ^pid, 1}, 5_000
+    send(pid, {:assign_piece, 2, Enum.at(hashes, 2)})
+    assert_receive {:assign_accepted, ^pid, 2}, 5_000
+    assert_receive {:piece_complete, ^pid, 2}, 5_000
+    assert Process.alive?(pid)
+    GenServer.stop(pid, :normal)
+    assert_receive {:EXIT, ^pid, :normal}, 5_000
+    Process.flag(:trap_exit, false)
+  end
+
+  test "slow blocks still report progress at least once a second", ctx do
+    # Batching must not blind the watchdog: blocks trickling in slower
+    # than the batch cadence report on a time bound instead.
+    info = %{:"piece length" => 32_768, name: "trickle.bin", length: 32_768}
+    :ok = TorrentClient.Disk.init_layout(ctx.base, info)
+    data = :crypto.strong_rand_bytes(2 * 16_384)
+    hash = :crypto.hash(:sha, data)
+    info_hash = :crypto.strong_rand_bytes(20)
+    parent = self()
+    peer_hs = Handshake.init(info_hash, @fake_id) |> Handshake.serialize()
+
+    {:ok, f0} =
+      PeerMessage.encode(%Piece{index: 0, begin: 0, block: binary_part(data, 0, 16_384)})
+
+    <<fl0::32-big, fpay0::binary>> = f0
+
+    {:ok, f1} =
+      PeerMessage.encode(%Piece{
+        index: 0,
+        begin: 16_384,
+        block: binary_part(data, 16_384, 16_384)
+      })
+
+    <<fl1::32-big, fpay1::binary>> = f1
+
+    {:ok, script} =
+      ScriptSock.start(
+        [
+          :ok,
+          {:ok, peer_hs},
+          :ok,
+          :ok,
+          {:ok, <<0, 0, 0, 2>>},
+          {:ok, <<5, 0b10000000>>},
+          {:ok, <<0, 0, 0, 1>>},
+          {:ok, <<1>>},
+          :ok,
+          :ok,
+          fn ->
+            Process.sleep(300)
+            {:ok, <<fl0::32-big>>}
+          end,
+          {:ok, fpay0},
+          fn ->
+            Process.sleep(1_300)
+            {:ok, <<fl1::32-big>>}
+          end,
+          {:ok, fpay1}
+        ],
+        parent
+      )
+
+    # Hand-rolled frames above carry the exact lengths, so any
+    # leftover script item at the end means the worker asked for
+    # something unexpected.
+    expect(TorrentClient.NetworkMock, :connect, fn _peer -> {:ok, script} end)
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid} =
+      PeerWorker.start_link(
+        worker_opts(ctx, info_hash, 1,
+          network: TorrentClient.NetworkMock,
+          sock: ScriptSock,
+          report_to: parent,
+          info: info,
+          piece_hash: hash,
+          recv_timeout: 10_000
+        )
+      )
+
+    assert_receive {:block_progress, 0}, 5_000
+    assert_receive {:block_progress, 0}, 5_000
+    assert_receive {:piece_complete, ^pid, 0}, 5_000
+    assert {:ok, data} == Disk.read_piece(ctx.base, info, 0)
+    Process.flag(:trap_exit, false)
+  end
+
+  defp forward_loop(test) do
+    receive do
+      msg ->
+        send(test, msg)
+        forward_loop(test)
+    end
+  end
+
+  defp greet(sock, info_hash, bits, _pieces) do
+    :ok = :gen_tcp.send(sock, Handshake.init(info_hash, @fake_id) |> Handshake.serialize())
+    send_message(sock, %Bitfield{bits: bits})
+    {:ok, %Interested{}, <<>>} = recv_frame(sock)
+    {:ok, %Unchoke{}, <<>>} = recv_frame(sock)
+    sock
+  end
+
+  defp serve_indexed_piece(sock, index, data) do
+    {:ok, %Request{index: ^index, begin: 0, length: 16_384}, <<>>} = recv_frame(sock)
+    send_message(sock, %Piece{index: index, begin: 0, block: data})
   end
 
   defp keepalive_loop(sock) do

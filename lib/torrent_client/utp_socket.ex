@@ -180,6 +180,21 @@ defmodule TorrentClient.UtpSocket do
     end
   end
 
+  # Zero-count poll: report buffered bytes if any, an empty binary when
+  # the socket is open but drained, or closed — without ever waiting.
+  # The peer worker's idle poll relies on exactly this contract.
+  def handle_call({:recv, 0, _timeout}, _from, %{recv_app: <<>>} = state) do
+    if eof_drained?(state) or state.status == :closed do
+      {:reply, {:error, :closed}, state}
+    else
+      {:reply, {:ok, <<>>}, state}
+    end
+  end
+
+  def handle_call({:recv, 0, _timeout}, _from, state) do
+    {:reply, {:ok, state.recv_app}, %{state | recv_app: <<>>}}
+  end
+
   def handle_call({:recv, count, timeout}, from, state) do
     cond do
       byte_size(state.recv_app) >= count ->
