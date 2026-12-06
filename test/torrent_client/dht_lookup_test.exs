@@ -12,8 +12,11 @@ defmodule TorrentClient.DhtLookupTest do
 
   test "non-binary values entries are dropped without crashing" do
     ih = :crypto.strong_rand_bytes(20)
-    good = %Peer{ip_tuple: {127, 0, 0, 1}, port: 6881}
-    {:ok, _pid, port} = DhtNet.start_link(raw_values: %{ih => [300, Dht.encode_peers([good])]})
+    good = %Peer{ip_tuple: {1, 2, 3, 4}, port: 6881}
+    bad = %Peer{ip_tuple: {0, 0, 0, 0}, port: 0}
+
+    {:ok, _pid, port} =
+      DhtNet.start_link(raw_values: %{ih => [300, Dht.encode_peers([bad, good])]})
 
     assert {:ok, %{peers: [^good]}} =
              DhtLookup.lookup(ih,

@@ -66,7 +66,11 @@ defmodule Tracker do
     if Map.has_key?(decoded, "peers") or Map.has_key?(decoded, "peers6") do
       with {:ok, v4} <- parse_family(decoded, "peers", :ipv4),
            {:ok, v6} <- parse_family(decoded, "peers6", :ipv6) do
-        {:ok, Peer.filter_usable(v4 ++ v6)}
+        # Log what the coordinator can actually dial: trackers pad
+        # replies with unspecified/zero-port sentinels.
+        usable = Peer.filter_usable(v4 ++ v6)
+        Logger.debug("parsed peers: #{inspect(usable)}")
+        {:ok, usable}
       end
     else
       {:error, :unknown_tracker_response}
@@ -86,7 +90,7 @@ defmodule Tracker do
         {:ok, []}
 
       peers when is_binary(peers) ->
-        peers |> Peer.parse_compact(family) |> tap(&log_parsed/1)
+        Peer.parse_compact(peers, family)
 
       peers when is_list(peers) ->
         parse_dict_peers(peers)
@@ -95,9 +99,6 @@ defmodule Tracker do
         {:error, {:invalid_peers, key}}
     end
   end
-
-  defp log_parsed({:ok, peers}), do: Logger.debug("parsed peers: #{inspect(peers)}")
-  defp log_parsed(_), do: :ok
 
   defp parse_dict_peers(entries) do
     Enum.reduce_while(entries, {:ok, []}, fn

@@ -35,8 +35,16 @@ defmodule TorrentClient.DhtDiscoveryTest do
     base = Path.join(tmp, "dht")
     seed = seed_for(raw_info, data)
 
+    # DHT values must be dialable to complete: loopback is filtered by
+    # design, so serve the seed on the LAN address (the seed listens
+    # on all interfaces).
+    lan = lan_ip()
+    lan_seed = %{seed | ip_tuple: lan}
+
     {:ok, _, dht_port} =
-      DhtNet.start_link(values: %{(Torrent.info_hash(raw_info) |> Base.decode16!()) => [seed]})
+      DhtNet.start_link(
+        values: %{(Torrent.info_hash(raw_info) |> Base.decode16!()) => [lan_seed]}
+      )
 
     session =
       start_supervised!(
@@ -58,5 +66,25 @@ defmodule TorrentClient.DhtDiscoveryTest do
 
     assert {:ok, id} = Session.add_torrent(path, [base_dir: base], session)
     assert %{status: :complete} = await_status(session, id, :complete, 15_000)
+  end
+
+  # First non-loopback IPv4: the only self-dialable address the DHT
+  # filter lets through. Flunks loudly when the sandbox has none
+  # instead of silently testing nothing.
+  defp lan_ip do
+    {:ok, ifaddrs} = :inet.getifaddrs()
+
+    ifaddrs
+    |> Enum.flat_map(fn {_, opts} -> Keyword.get_values(opts, :addr) end)
+    |> Enum.find(fn
+      {127, _, _, _} -> false
+      {0, 0, 0, 0} -> false
+      ip when tuple_size(ip) == 4 -> true
+      _ -> false
+    end)
+    |> case do
+      nil -> flunk("no non-loopback IPv4 interface for the DHT seed")
+      ip -> ip
+    end
   end
 end

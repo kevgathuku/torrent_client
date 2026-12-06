@@ -72,7 +72,8 @@ defmodule TorrentClient.DhtServerTest do
   end
 
   test "peers_for completes a lookup through scripted nodes" do
-    seed = %Peer{ip_tuple: {127, 0, 0, 1}, port: 9}
+    # TEST-NET-1: passes the usable filter but is never dialed here.
+    seed = %Peer{ip_tuple: {192, 0, 2, 1}, port: 9}
     ih = :crypto.strong_rand_bytes(20)
     node_b_id = :binary.copy(<<"B">>, 20)
 
