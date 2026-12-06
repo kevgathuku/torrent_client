@@ -7,7 +7,7 @@ in `.agents/skills/` and are not tracked here.)
 
 ### Added
 
-- Persistent peer connections: one worker holds one peer connection across many pieces (idle between assignments with keepalive/Have polling), so torrents cost handshakes per peer instead of per piece. The pure `PieceScheduler` prefers started pieces with known-remaining blocks, then idle connected holders, then rarest-first, then endgame duplication; progress reports batch (first block plus every fourth) instead of per-block chatter, and the default peer cap rises from 4 to 50.
+- Persistent peer connections: one worker holds one peer connection across many pieces (idle between assignments with keepalive/Have polling), so torrents cost handshakes per peer instead of per piece. The pure `PieceScheduler` prefers started pieces with known-remaining blocks, then rarest-first (connected holders break rarity ties without overruling rarity), then endgame duplication; progress reports batch (first block, every fourth, or after 1s of silence) instead of per-block chatter, and the default peer cap rises from 4 to 50.
 
 - OTP Application with Registry plus session supervisor; per-identity addressing ends the named-singleton trap.
 - Network, disk, and clock effect seams (behaviours + Mox doubles); workers take impls via start opts.

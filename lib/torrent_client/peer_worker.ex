@@ -54,6 +54,7 @@ defmodule TorrentClient.PeerWorker do
   # liveness signal): per-block reports would DDoS the coordinator's
   # mailbox at 16 KiB blocks × dozens of peers.
   @progress_every 4
+  @progress_gap_ms 1_000
   @piece_timeout 30_000
   @first_byte_timeout 5_000
   @max_consecutive_timeouts 3
@@ -97,8 +98,9 @@ defmodule TorrentClient.PeerWorker do
   it also receives `{:piece_complete, pid, index}` after a verified write
   (`pid` is the reporting worker, so the coordinator attributes bytes
   exactly even with endgame duplicates),
-  `{:block_progress, index}` on the first accepted block and every
-  #{@progress_every}th after, and `{:availability,
+  `{:block_progress, index}` on the first accepted block, every
+  #{@progress_every}th after, and whenever a block arrives long after
+  the previous report, and `{:availability,
   worker_pid, set}` whenever the peer's known pieces grow (bitfield or
   `Have`). The coordinator consumes these; the worker never blocks on
   them.
@@ -151,6 +153,7 @@ defmodule TorrentClient.PeerWorker do
       first_byte_timeout: Keyword.get(opts, :first_byte_timeout, @first_byte_timeout),
       pipeline: PeerPipeline.init(Keyword.get(opts, :max_inflight, @max_inflight)),
       progress_since: 0,
+      last_progress_at: 0,
       report_to: Keyword.get(opts, :report_to, nil),
       report_ref: monitor_report(Keyword.get(opts, :report_to, nil)),
       idle_timeout: Keyword.get(opts, :idle_timeout, @idle_timeout),
@@ -203,6 +206,7 @@ defmodule TorrentClient.PeerWorker do
             inflight: [],
             received: %{},
             progress_since: 0,
+            last_progress_at: now,
             pipeline: %{state.pipeline | received_count: 0},
             served_at: now,
             deadline_at: now + state.piece_timeout,
@@ -628,9 +632,10 @@ defmodule TorrentClient.PeerWorker do
   # have read half a frame), drop per-piece assembly, and poll posture
   # messages while idle so Haves never go stale. The poll re-arms
   # itself; the deadline closes connections the swarm abandoned.
-  # Stale answers from timed-out requests stay remembered only for the
-  # piece just finished: anything older can never arrive this late on
-  # an ordered stream, so it would leak one entry per timed-out block.
+  # Stale answers from timed-out requests stay remembered for the last
+  # two finished pieces: anything older can never arrive this late on
+  # an ordered stream without an out-of-order peer, so it would leak
+  # one entry per timed-out block. Anything older still fails closed.
   defp become_idle(state) do
     finished = state.piece_index
 
@@ -644,7 +649,10 @@ defmodule TorrentClient.PeerWorker do
         deadline_at: nil,
         idle_since: state.clock.monotonic_ms(),
         idle_gen: state.idle_gen + 1,
-        stale: MapSet.filter(state.stale, fn {index, _begin, _length} -> index == finished end)
+        stale:
+          MapSet.filter(state.stale, fn {index, _begin, _length} ->
+            index == finished or index == finished - 1
+          end)
     }
 
     {:noreply, schedule_idle_poll(state)}
@@ -808,9 +816,7 @@ defmodule TorrentClient.PeerWorker do
   # never complete, so anything off-plan is a protocol error stop.
   defp handle_piece(state, %Piece{index: index, begin: begin, block: block}) do
     cond do
-      index == state.piece_index and
-        List.keyfind(state.blocks, begin, 0) == {begin, byte_size(block)} and
-          Torrent.validate_block(state.info, index, begin, block) == :ok ->
+      expected_block?(state, index, begin, block) ->
         now = state.clock.monotonic_ms()
 
         pipeline = PeerPipeline.note_received(state.pipeline, state.last_send_at, now)
@@ -823,20 +829,25 @@ defmodule TorrentClient.PeerWorker do
             progress_since: since
         }
 
-        if since == 1 or rem(since, @progress_every) == 0 do
-          report(state, {:block_progress, index})
-        end
+        state =
+          if since == 1 or rem(since, @progress_every) == 0 or
+               now - state.last_progress_at >= @progress_gap_ms do
+            report(state, {:block_progress, index})
+            %{state | last_progress_at: now}
+          else
+            state
+          end
 
         serve(%{state | inflight: List.keydelete(state.inflight, begin, 0)})
 
-      MapSet.member?(state.stale, {index, begin, byte_size(block)}) and
-          Torrent.validate_block(state.info, index, begin, block) == :ok ->
-        # Late answer to a timed-out request: requested once, answered
-        # twice, the second copy landing after the piece moved on.
-        # Consume it so the stream stays framed, without credit.
+      stale_block?(state, index, begin, block) ->
+        # Late answer to a timed-out request: requested, re-requested,
+        # answered twice, the copies landing after the piece moved on.
+        # Consume it so the stream stays framed, without credit. The
+        # key stays: a second duplicate (double timeout) drops the same
+        # way, and become_idle/1 bounds the set to the last two pieces.
         Logger.debug("Dropping late duplicate #{index}@#{begin}")
-        stale = MapSet.delete(state.stale, {index, begin, byte_size(block)})
-        serve(%{state | stale: stale})
+        serve(state)
 
       true ->
         Logger.debug(
@@ -845,6 +856,17 @@ defmodule TorrentClient.PeerWorker do
 
         {:stop, :unexpected_piece, state}
     end
+  end
+
+  defp expected_block?(state, index, begin, block) do
+    index == state.piece_index and
+      List.keyfind(state.blocks, begin, 0) == {begin, byte_size(block)} and
+      Torrent.validate_block(state.info, index, begin, block) == :ok
+  end
+
+  defp stale_block?(state, index, begin, block) do
+    MapSet.member?(state.stale, {index, begin, byte_size(block)}) and
+      Torrent.validate_block(state.info, index, begin, block) == :ok
   end
 
   defp verify_and_write(state) do
