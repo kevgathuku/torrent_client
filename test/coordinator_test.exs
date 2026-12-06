@@ -1271,7 +1271,7 @@ defmodule CoordinatorTest do
       # The gain lands with the first real request: the worker is
       # mid-serve, so the Have replays inline and clears the miss
       # deterministically (no sleep races the millisecond serves).
-      {:ok, %Request{} = req, <<>>} = recv_frame(sock)
+      {:ok, %Request{} = req} = recv_request(sock)
       send_message(sock, %Have{index: 0})
       serve_request(sock, data, req)
       serve_all(sock, data)
