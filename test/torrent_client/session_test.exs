@@ -989,6 +989,9 @@ defmodule TorrentClient.SessionTest do
     assert %{status: :downloading} = await_status(session, id, :downloading, 2_000)
 
     await_counter(counter, 1)
+    # Arming first: the counter only proves the tracker was hit, not
+    # that the retry timer this pause must cancel is scheduled.
+    await_armed(session, Base.decode16!(id))
     assert {:ok, ^id} = Session.pause(id, session)
 
     Process.sleep(700)
@@ -1007,17 +1010,25 @@ defmodule TorrentClient.SessionTest do
     {path, _info, _data} = craft(tmp, "zg", 2, "udp://127.0.0.1:#{port}/announce")
     base = Path.join(tmp, "zg")
 
-    assert {:ok, id} = Session.add_torrent(path, [base_dir: base], session)
+    # Active download first: a hanging peer starts the coordinator
+    # without arming any retry, so the report below is what triggers
+    # discovery — not the background empty-announce path.
+    assert {:ok, id} =
+             Session.add_torrent(path, [base_dir: base, peers: [blackhole()]], session)
+
     raw = Base.decode16!(id)
     assert %{status: :downloading} = await_status(session, id, :downloading, 2_000)
-    await_counter(counter, 1)
+    await_subtree(session, raw)
 
     send(session, {:swarm_exhausted, raw, %{verified: 0, total: 2}})
-    Process.sleep(50)
+
+    # The report armed a retry instead of going terminal: still
+    # downloading with a pending generation, observed synchronously.
+    await_armed(session, raw)
     assert %{status: :downloading} = Enum.find(Session.status(session), &(&1.id == id))
 
     assert %{status: :exhausted} = await_status(session, id, :exhausted, 5_000)
-    assert Agent.get(counter, & &1) >= 2
+    assert Agent.get(counter, & &1) == 2
   end
 
   test "a stale retry token never re-announces", %{sup: sup, tmp: tmp} do
@@ -1089,6 +1100,28 @@ defmodule TorrentClient.SessionTest do
 
       true ->
         Process.sleep(20) && await_armed(session, raw, deadline)
+    end
+  end
+
+  # The subtree is up once the entry holds a live supervisor.
+  defp await_subtree(session, raw, deadline \\ nil) do
+    deadline = deadline || System.monotonic_time(:millisecond) + 5_000
+
+    started? =
+      case :sys.get_state(session) do
+        %{torrents: %{^raw => %{sup: sup}}} when is_pid(sup) -> true
+        _ -> false
+      end
+
+    cond do
+      started? ->
+        :ok
+
+      System.monotonic_time(:millisecond) > deadline ->
+        raise "timed out waiting for subtree"
+
+      true ->
+        Process.sleep(20) && await_subtree(session, raw, deadline)
     end
   end
 
