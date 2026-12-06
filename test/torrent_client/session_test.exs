@@ -1631,7 +1631,10 @@ defmodule TorrentClient.SessionTest do
       %{fetch: fetch} = :sys.get_state(session).torrents[raw]
       assert map_size(fetch) == 1
       [{_mon, pid}] = Map.to_list(fetch)
-      children = DynamicSupervisor.which_children(sup)
+      # Owned by the session's own fetch supervisor, not the shared
+      # one — and never linked to the session itself.
+      %{fetch_sup: fetch_sup} = :sys.get_state(session)
+      children = DynamicSupervisor.which_children(fetch_sup)
       assert Enum.any?(children, fn {_, cpid, _, _} -> cpid == pid end)
       {:links, links} = Process.info(session, :links)
       refute pid in links
@@ -1730,6 +1733,70 @@ defmodule TorrentClient.SessionTest do
 
       assert {:ok, ^hex} = Session.add_magnet(uri, [base_dir: base, peers: peers], session)
       assert %{status: :complete} = await_status(session, hex, :complete, 30_000)
+    end
+
+    test "killing the session during a blocked fetch stops the worker", %{tmp: tmp, sup: sup} do
+      # Long recv budget: the only timely death is the owner monitor.
+      session = start_session(sup, recv_timeout: 30_000)
+      data = for _ <- 1..2, do: :crypto.strong_rand_bytes(16_384)
+      hashes = Enum.map(data, &:crypto.hash(:sha, &1))
+
+      info = %{
+        "length" => 2 * 16_384,
+        "name" => "kill.bin",
+        "piece length" => 16_384,
+        "pieces" => Enum.join(hashes)
+      }
+
+      metadata = Bento.encode!(info)
+      info_hash = :crypto.hash(:sha, metadata)
+      hex = Base.encode16(info_hash)
+      {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+      {:ok, port} = :inet.port(listen)
+
+      spawn(fn ->
+        {:ok, sock} = :gen_tcp.accept(listen, 10_000)
+        {:ok, bytes} = :gen_tcp.recv(sock, 68, 5_000)
+        {:ok, %Handshake{info_hash: ^info_hash}} = Handshake.deserialize(bytes)
+        # Matching handshake, then silence: the fetch blocks in recv.
+        :ok =
+          :gen_tcp.send(
+            sock,
+            Handshake.init(info_hash, "FFFFFFFFFFFFFFFFFFFF") |> Handshake.serialize()
+          )
+
+        Process.sleep(30_000)
+      end)
+
+      base = Path.join(tmp, "kill")
+
+      assert {:ok, ^hex} =
+               Session.add_magnet(
+                 "magnet:?xt=urn:btih:#{hex}",
+                 [base_dir: base, peers: [%Peer{ip_tuple: {127, 0, 0, 1}, port: port}]],
+                 session
+               )
+
+      raw = Base.decode16!(hex)
+      pid = poll_fetch_worker(session, raw)
+      mon = Process.monitor(pid)
+      # Must beat the worker's own 2s recv timeout: a DOWN inside
+      # this window can only come from the owner monitor, not from
+      # the worker expiring on its own.
+      Process.exit(session, :kill)
+      assert_receive {:DOWN, ^mon, :process, ^pid, _}, 1_000
+    end
+
+    defp poll_fetch_worker(session, raw, tries \\ 50) do
+      case :sys.get_state(session).torrents[raw] do
+        %{fetch: fetch} when map_size(fetch) > 0 ->
+          [{_mon, pid}] = Map.to_list(fetch)
+          pid
+
+        _ when tries > 0 ->
+          Process.sleep(100)
+          poll_fetch_worker(session, raw, tries - 1)
+      end
     end
 
     test "adding the same magnet twice is rejected", %{session: session, tmp: tmp} do
