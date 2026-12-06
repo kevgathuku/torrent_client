@@ -1012,6 +1012,19 @@ defmodule TorrentClient.SessionTest do
     assert Agent.get(counter, & &1) >= 2
   end
 
+  test "a restarted session reuses the surviving DHT node", %{sup: sup, tmp: tmp} do
+    name = :"dht_reuse_#{:erlang.unique_integer([:positive])}"
+
+    {:ok, _} =
+      DynamicSupervisor.start_child(
+        sup,
+        {TorrentClient.DhtServer, [name: name, port: 0, dht_cache_path: Path.join(tmp, "x.dat")]}
+      )
+
+    session = start_session(sup, dht: true, dht_name: name, dht_bootstrap_nodes: [])
+    assert :sys.get_state(session).dht == name
+  end
+
   defp await_counter(counter, n, deadline \\ nil) do
     deadline = deadline || System.monotonic_time(:millisecond) + 5_000
 

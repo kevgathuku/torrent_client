@@ -531,6 +531,11 @@ defmodule TorrentClient.Session do
         {:ok, _} ->
           name
 
+        # A restarted session finds its pre-crash node still
+        # supervised: reuse it instead of going tracker-only.
+        {:error, {:already_started, _pid}} ->
+          name
+
         {:error, reason} ->
           Logger.warning("DHT node failed to start (#{inspect(reason)}); tracker-only discovery")
           nil
