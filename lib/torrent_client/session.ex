@@ -139,9 +139,17 @@ defmodule TorrentClient.Session do
     Logger.debug("session starting on port #{port}")
     supervisor = Keyword.get(opts, :supervisor, TorrentClient.SessionSupervisor)
 
+    # Own fetch supervisor, linked: any session death — including
+    # :kill, which skips terminate/2 — drops the link and with it
+    # every in-flight fetch worker, however blocked its recv is. A
+    # monitor alone could only act at the next message-handling
+    # point, i.e. up to recv_timeout late.
+    {:ok, fetch_sup} = DynamicSupervisor.start_link(strategy: :one_for_one)
+
     {:ok,
      %{
        port: port,
+       fetch_sup: fetch_sup,
        peer_id: Utils.generate_peer_id(),
        torrents: %{},
        pending: %{},
@@ -885,7 +893,7 @@ defmodule TorrentClient.Session do
       report_to: self()
     ]
 
-    case DynamicSupervisor.start_child(state.supervisor, {MetadataWorker, opts}) do
+    case DynamicSupervisor.start_child(state.fetch_sup, {MetadataWorker, opts}) do
       {:ok, pid} -> {:ok, Process.monitor(pid), pid, entry}
       {:error, _} -> {:error, entry}
     end

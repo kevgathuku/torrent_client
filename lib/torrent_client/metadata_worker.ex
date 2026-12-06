@@ -48,11 +48,14 @@ defmodule TorrentClient.MetadataWorker do
 
   @impl true
   def init(opts) do
+    report_to = Keyword.get(opts, :report_to)
+
     state = %{
       peer: Keyword.fetch!(opts, :peer),
       info_hash: Keyword.fetch!(opts, :info_hash),
       recv_timeout: Keyword.get(opts, :recv_timeout, 5_000),
-      report_to: Keyword.get(opts, :report_to),
+      report_to: report_to,
+      owner_mon: if(is_pid(report_to), do: Process.monitor(report_to)),
       socket: nil,
       ext_id: nil,
       total: nil,
@@ -60,6 +63,13 @@ defmodule TorrentClient.MetadataWorker do
     }
 
     {:ok, state, {:continue, :connect}}
+  end
+
+  # The owner (session) may die any way, including :kill which
+  # skips terminate: its death stops the fetch wherever it waits.
+  @impl true
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{owner_mon: ref} = state) do
+    {:stop, :normal, state}
   end
 
   @impl true
