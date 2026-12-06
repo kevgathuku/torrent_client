@@ -1012,6 +1012,31 @@ defmodule TorrentClient.SessionTest do
     assert Agent.get(counter, & &1) >= 2
   end
 
+  test "a stale retry token never re-announces", %{sup: sup, tmp: tmp} do
+    {:ok, counter} = Agent.start_link(fn -> 0 end)
+    port = empty_tracker(counter)
+    session = start_session(sup, announce_retry_backoffs: [60_000, 60_000])
+
+    {path, _info, _data} = craft(tmp, "tok", 1, "udp://127.0.0.1:#{port}/announce")
+    base = Path.join(tmp, "tok")
+
+    assert {:ok, id} = Session.add_torrent(path, [base_dir: base], session)
+    raw = Base.decode16!(id)
+    await_counter(counter, 1)
+    await_armed(session, raw)
+
+    %{torrents: %{^raw => entry}} = :sys.get_state(session)
+
+    # A timer from a previous incarnation carries a foreign token.
+    send(session, {:retry_announce, raw, entry.retry_gen, make_ref()})
+    Process.sleep(200)
+    assert Agent.get(counter, & &1) == 1
+
+    # The entry's own token still re-announces.
+    send(session, {:retry_announce, raw, entry.retry_gen, Map.get(entry, :incarnation)})
+    await_counter(counter, 2)
+  end
+
   test "a restarted session reuses the surviving DHT node", %{sup: sup, tmp: tmp} do
     name = :"dht_reuse_#{:erlang.unique_integer([:positive])}"
 
@@ -1023,6 +1048,30 @@ defmodule TorrentClient.SessionTest do
 
     session = start_session(sup, dht: true, dht_name: name, dht_bootstrap_nodes: [])
     assert :sys.get_state(session).dht == name
+  end
+
+  # The retry is armed once the entry carries the next generation:
+  # announcing only proves the tracker was hit, not that the timer
+  # the pause must beat is scheduled.
+  defp await_armed(session, raw, deadline \\ nil) do
+    deadline = deadline || System.monotonic_time(:millisecond) + 5_000
+
+    armed? =
+      case :sys.get_state(session) do
+        %{torrents: %{^raw => %{retry_gen: gen}}} when gen >= 1 -> true
+        _ -> false
+      end
+
+    cond do
+      armed? ->
+        :ok
+
+      System.monotonic_time(:millisecond) > deadline ->
+        raise "timed out waiting for an armed retry"
+
+      true ->
+        Process.sleep(20) && await_armed(session, raw, deadline)
+    end
   end
 
   defp await_counter(counter, n, deadline \\ nil) do

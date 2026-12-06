@@ -293,12 +293,14 @@ defmodule TorrentClient.Session do
     end
   end
 
-  # A re-announce timer fires: another attempt only while the entry is
-  # still waiting with no progress. Paused, completed, progressed, or
-  # re-added entries drop the stale timer.
-  def handle_info({:retry_announce, raw, gen}, state) do
+  # A re-announce timer fires: another attempt only while the entry
+  # is still waiting with no progress. Paused, completed, progressed,
+  # re-added, or replaced entries drop the stale timer: the incarnation
+  # token distinguishes the entry the timer was armed for from a
+  # same-generation replacement.
+  def handle_info({:retry_announce, raw, gen, token}, state) do
     case Map.fetch(state.torrents, raw) do
-      {:ok, %{retry_gen: ^gen, status: :downloading} = entry}
+      {:ok, %{retry_gen: ^gen, incarnation: ^token, status: :downloading} = entry}
       when entry.verified == entry.initial_verified ->
         torrent = %{
           hashes: Torrent.get_piece_hashes(entry.bento),
@@ -426,13 +428,13 @@ defmodule TorrentClient.Session do
   defp retryable?(_report, _entry), do: false
 
   # Arm the next re-announce: one backoff step per attempt, bounded by
-  # the schedule. Stale timers die on the generation check in the
-  # timer handler above.
+  # the schedule. Stale timers die on the generation and incarnation
+  # checks in the timer handler above.
   defp schedule_retry(state, raw, %{retries_left: left} = entry) when left > 0 do
     backoffs = state.announce_retry_backoffs
     delay = Enum.at(backoffs, length(backoffs) - left, List.last(backoffs))
     gen = entry.retry_gen + 1
-    Process.send_after(self(), {:retry_announce, raw, gen}, delay)
+    Process.send_after(self(), {:retry_announce, raw, gen, entry.incarnation}, delay)
 
     put_in(state.torrents[raw], %{entry | retries_left: left - 1, retry_gen: gen})
   end
@@ -584,6 +586,7 @@ defmodule TorrentClient.Session do
         initial_verified: length(verified),
         retries_left: length(state.announce_retry_backoffs),
         retry_gen: 0,
+        incarnation: make_ref(),
         total: length(hashes)
       }
 
