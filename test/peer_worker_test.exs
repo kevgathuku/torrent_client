@@ -192,7 +192,9 @@ defmodule PeerWorkerTest do
   # strictly: the codec's lenient fallback must not bless our own bytes.
   defp expect_ext_hs(sock) do
     {:ok, %PeerMessage.Extended{ext_id: 0, payload: ours}, <<>>} = recv_frame(sock)
-    {:ok, %{"m" => %{}}} = Bento.decode(ours)
+    # Equality, not match: %{} as a pattern accepts any map. ffa.8
+    # updates this the day we announce a real extension.
+    assert {:ok, %{"m" => %{}}} == Bento.decode(ours)
     :ok
   end
 
