@@ -3,7 +3,9 @@ defmodule TorrentClient.DhtLookupTest do
   Lookup robustness against hostile networks: flooding peers and
   malformed responses must not wedge or crash the crawl.
   """
-  use ExUnit.Case, async: true
+  # Sync module by design: the flood test saturates schedulers, which
+  # would starve co-running async tests' timeouts.
+  use ExUnit.Case, async: false
 
   alias TorrentClient.{Dht, DhtLookup}
   alias DhtNet
