@@ -7,12 +7,14 @@ defmodule Handshake do
   # drop the handshake otherwise; our own seeds accept anything, which
   # is why only a real client caught this.
   @protocol "BitTorrent protocol"
-  # Our reserved bits: BEP-10 extension protocol, bit 20 from the right
-  # (reserved_byte[5] & 0x10). Always advertised; the bus carries every
-  # extension, so there is no configuration to gate it on.
-  @capabilities <<0, 0, 0, 0, 0, 0x10, 0, 0>>
+  # Our reserved bits, always advertised: BEP-10 extension protocol,
+  # bit 20 from the right (reserved_byte[5] & 0x10), and BEP-6 fast
+  # extension, third least significant bit of the last byte.
+  @capabilities <<0, 0, 0, 0, 0, 0x10, 0, 0x04>>
   @extension_bit_mask 0x10
   @extension_bit_byte 5
+  @fast_bit_mask 0x04
+  @fast_bit_byte 7
 
   @protocol_length byte_size(@protocol)
 
@@ -22,6 +24,11 @@ defmodule Handshake do
   @doc "Whether the peer's handshake advertised BEP-10 support."
   def supports_extensions?(%__MODULE__{reserved: reserved}) do
     :binary.at(reserved, @extension_bit_byte) |> Bitwise.band(@extension_bit_mask) != 0
+  end
+
+  @doc "Whether the peer's handshake advertised BEP-6 fast support."
+  def supports_fast?(%__MODULE__{reserved: reserved}) do
+    :binary.at(reserved, @fast_bit_byte) |> Bitwise.band(@fast_bit_mask) != 0
   end
 
   def init(info_hash, peer_id) do

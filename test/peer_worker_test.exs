@@ -131,15 +131,20 @@ defmodule PeerWorkerTest do
   alias TorrentClient.{Disk, PeerWorker}
 
   alias PeerMessage.{
+    AllowedFast,
     Bitfield,
     Cancel,
     Choke,
     Have,
+    HaveAll,
+    HaveNone,
     Interested,
     KeepAlive,
     NotInterested,
     Piece,
+    Reject,
     Request,
+    Suggest,
     Unchoke
   }
 
@@ -217,6 +222,18 @@ defmodule PeerWorkerTest do
     :ok = :gen_tcp.send(sock, Handshake.init(info_hash, @fake_id) |> Handshake.serialize())
     send_message(sock, %Bitfield{bits: <<0b10000000>>})
     {:ok, payload} = TorrentClient.Extension.encode_handshake(ext_map)
+    send_message(sock, %PeerMessage.Extended{ext_id: 0, payload: payload})
+    {:ok, %Interested{}, <<>>} = recv_frame(sock)
+    {:ok, %Unchoke{}, <<>>} = recv_frame(sock)
+    :ok = expect_ext_hs(sock)
+    sock
+  end
+
+  # Same wire greeting without any bitfield: BEP-6 HaveAll/None
+  # replace it, so the seed must not send one.
+  defp greet_no_bits(sock, info_hash) do
+    :ok = :gen_tcp.send(sock, Handshake.init(info_hash, @fake_id) |> Handshake.serialize())
+    {:ok, payload} = TorrentClient.Extension.encode_handshake(%{})
     send_message(sock, %PeerMessage.Extended{ext_id: 0, payload: payload})
     {:ok, %Interested{}, <<>>} = recv_frame(sock)
     {:ok, %Unchoke{}, <<>>} = recv_frame(sock)
@@ -2408,5 +2425,175 @@ defmodule PeerWorkerTest do
     :ok = :gen_tcp.send(sock, bytes)
     Process.sleep(20)
     keepalive_loop(sock)
+  end
+
+  describe "fast extension (BEP-6)" do
+    test "have-all replaces the bitfield and the piece completes", ctx do
+      info_hash = :crypto.strong_rand_bytes(20)
+      parent = self()
+      {listen, port} = listen!()
+
+      spawn(fn ->
+        sock = listen |> accept_handshake(info_hash) |> greet_no_bits(info_hash)
+        send_message(sock, %HaveAll{})
+        send_message(sock, %Unchoke{})
+        serve_piece(sock, ctx.data)
+        serve_piece(sock, ctx.data)
+        {:error, :closed} = :gen_tcp.recv(sock, 4, 5_000)
+        send(parent, :seed_done)
+      end)
+
+      Process.flag(:trap_exit, true)
+      {:ok, pid} = PeerWorker.start_link(worker_opts(ctx, info_hash, port, report_to: parent))
+
+      assert_receive {:availability, ^pid, avail}, 5_000
+      assert MapSet.member?(avail, 0)
+      GenServer.stop(pid, :normal)
+      assert_receive {:EXIT, ^pid, :normal}, 5_000
+      assert_receive :seed_done, 5_000
+      assert {:ok, ctx.data} == Disk.read_piece(ctx.base, ctx.info, 0)
+    end
+
+    test "have-none idles the worker as missing", ctx do
+      info_hash = :crypto.strong_rand_bytes(20)
+      {listen, port} = listen!()
+
+      spawn(fn ->
+        sock = listen |> accept_handshake(info_hash) |> greet_no_bits(info_hash)
+        send_message(sock, %HaveNone{})
+        send_message(sock, %Unchoke{})
+        # No request can ever arrive: the peer has nothing.
+        {:error, :timeout} = :gen_tcp.recv(sock, 4, 1_000)
+      end)
+
+      Process.flag(:trap_exit, true)
+      {:ok, pid} = PeerWorker.start_link(worker_opts(ctx, info_hash, port, report_to: self()))
+
+      assert_receive {:piece_missing, ^pid, 0}, 5_000
+      assert Process.alive?(pid)
+      GenServer.stop(pid, :normal)
+    end
+
+    test "fast messages from a legacy peer close the connection", ctx do
+      info_hash = :crypto.strong_rand_bytes(20)
+      {listen, port} = listen!()
+
+      spawn(fn ->
+        {:ok, sock} = :gen_tcp.accept(listen, 5_000)
+        {:ok, bytes} = :gen_tcp.recv(sock, 68, 5_000)
+        {:ok, %Handshake{info_hash: ^info_hash}} = Handshake.deserialize(bytes)
+
+        :ok =
+          :gen_tcp.send(
+            sock,
+            <<19>> <> "BitTorrent protocol" <> <<0::64>> <> info_hash <> @fake_id
+          )
+
+        {:ok, %Interested{}, <<>>} = recv_frame(sock)
+        {:ok, %Unchoke{}, <<>>} = recv_frame(sock)
+        send_message(sock, %Bitfield{bits: <<0b10000000>>})
+        send_message(sock, %Unchoke{})
+        send_message(sock, %HaveAll{})
+        {:error, :closed} = :gen_tcp.recv(sock, 4, 5_000)
+      end)
+
+      Process.flag(:trap_exit, true)
+      {:ok, pid} = PeerWorker.start_link(worker_opts(ctx, info_hash, port))
+
+      assert_receive {:EXIT, ^pid, :fast_disabled}, 5_000
+    end
+
+    test "suggest counts as availability for the suggested piece", ctx do
+      # The worker starts choked, so the empty bitfield legitimately
+      # reports missing and idles: nothing is inflight to save it. The
+      # suggest then reports the gain, which is the coordinator's cue
+      # to reassign (covered by the missing-cleared test). The lone
+      # worker correctly stays idle, not completing.
+      info_hash = :crypto.strong_rand_bytes(20)
+      parent = self()
+      {listen, port} = listen!()
+
+      spawn(fn ->
+        sock = listen |> accept_handshake(info_hash) |> greet_no_bits(info_hash)
+        send_message(sock, %Bitfield{bits: <<0b00000000>>})
+        send_message(sock, %Unchoke{})
+        send_message(sock, %Suggest{index: 0})
+        # No request can follow: the worker idled on the miss, and no
+        # coordinator reassigns it here. Block until the test stops it.
+        {:error, :closed} = :gen_tcp.recv(sock, 4, 30_000)
+        send(parent, :seed_done)
+      end)
+
+      Process.flag(:trap_exit, true)
+      {:ok, pid} = PeerWorker.start_link(worker_opts(ctx, info_hash, port, report_to: parent))
+
+      assert_receive {:availability, ^pid, empty}, 5_000
+      assert MapSet.size(empty) == 0
+      assert_receive {:piece_missing, ^pid, 0}, 5_000
+      assert_receive {:availability, ^pid, avail}, 5_000
+      assert MapSet.member?(avail, 0)
+      assert Process.alive?(pid)
+      GenServer.stop(pid, :normal)
+      assert_receive {:EXIT, ^pid, :normal}, 5_000
+      assert_receive :seed_done, 5_000
+    end
+
+    test "reject requeues the block for a fresh request", ctx do
+      info_hash = :crypto.strong_rand_bytes(20)
+      parent = self()
+      {listen, port} = listen!()
+
+      spawn(fn ->
+        sock = listen |> accept_handshake(info_hash) |> greet(info_hash)
+        send_message(sock, %Unchoke{})
+        # First block served, second rejected once, then served on retry.
+        {:ok, %Request{begin: 0, length: len}, <<>>} = recv_frame(sock)
+        send_message(sock, %Piece{index: 0, begin: 0, block: binary_part(ctx.data, 0, len)})
+        {:ok, %Request{begin: rejected, length: rlen} = req, <<>>} = recv_frame(sock)
+        send_message(sock, %Reject{index: 0, begin: req.begin, length: req.length})
+        {:ok, %Request{begin: ^rejected, length: ^rlen}, <<>>} = recv_frame(sock)
+
+        send_message(sock, %Piece{
+          index: 0,
+          begin: rejected,
+          block: binary_part(ctx.data, rejected, rlen)
+        })
+
+        {:error, :closed} = :gen_tcp.recv(sock, 4, 5_000)
+        send(parent, :seed_done)
+      end)
+
+      Process.flag(:trap_exit, true)
+      {:ok, pid} = PeerWorker.start_link(worker_opts(ctx, info_hash, port))
+
+      GenServer.stop(pid, :normal)
+      assert_receive {:EXIT, ^pid, :normal}, 5_000
+      assert_receive :seed_done, 5_000
+      assert {:ok, ctx.data} == Disk.read_piece(ctx.base, ctx.info, 0)
+    end
+
+    test "allowed-fast pieces are requested while still choked", ctx do
+      info_hash = :crypto.strong_rand_bytes(20)
+      parent = self()
+      {listen, port} = listen!()
+
+      spawn(fn ->
+        sock = listen |> accept_handshake(info_hash) |> greet_no_bits(info_hash)
+        send_message(sock, %AllowedFast{index: 0})
+        # Never unchoked: only the allowed set makes requests legal.
+        serve_piece(sock, ctx.data)
+        serve_piece(sock, ctx.data)
+        {:error, :closed} = :gen_tcp.recv(sock, 4, 5_000)
+        send(parent, :seed_done)
+      end)
+
+      Process.flag(:trap_exit, true)
+      {:ok, pid} = PeerWorker.start_link(worker_opts(ctx, info_hash, port))
+
+      GenServer.stop(pid, :normal)
+      assert_receive {:EXIT, ^pid, :normal}, 5_000
+      assert_receive :seed_done, 5_000
+      assert {:ok, ctx.data} == Disk.read_piece(ctx.base, ctx.info, 0)
+    end
   end
 end

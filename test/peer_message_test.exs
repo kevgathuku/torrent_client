@@ -3,16 +3,21 @@ defmodule PeerMessageTest do
   use ExUnitProperties
 
   alias PeerMessage.{
+    AllowedFast,
     Bitfield,
     Cancel,
     Choke,
     Extended,
     Have,
+    HaveAll,
+    HaveNone,
     Interested,
     KeepAlive,
     NotInterested,
     Piece,
+    Reject,
     Request,
+    Suggest,
     Unchoke
   }
 
@@ -254,5 +259,58 @@ defmodule PeerMessageTest do
         %Piece{index: index, begin: begin, block: block}
       end
     ])
+  end
+
+  describe "fast extension messages (BEP-6)" do
+    test "suggest carries a 4-byte piece index under id 13" do
+      assert PeerMessage.encode(%Suggest{index: 7}) == {:ok, <<0, 0, 0, 5, 13, 0, 0, 0, 7>>}
+
+      assert PeerMessage.decode(<<0, 0, 0, 5, 13, 0, 0, 0, 7>>) ==
+               {:ok, %Suggest{index: 7}, <<>>}
+    end
+
+    test "have-all and have-none are bare ids 14 and 15" do
+      assert PeerMessage.encode(%HaveAll{}) == {:ok, <<0, 0, 0, 1, 14>>}
+      assert PeerMessage.encode(%HaveNone{}) == {:ok, <<0, 0, 0, 1, 15>>}
+
+      assert PeerMessage.decode(<<0, 0, 0, 1, 14>>) == {:ok, %HaveAll{}, <<>>}
+      assert PeerMessage.decode(<<0, 0, 0, 1, 15>>) == {:ok, %HaveNone{}, <<>>}
+    end
+
+    test "reject mirrors a request under id 16" do
+      msg = %Reject{index: 3, begin: 0, length: 16_384}
+
+      assert PeerMessage.encode(msg) ==
+               {:ok, <<0, 0, 0, 13, 16, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 64, 0>>}
+
+      assert PeerMessage.decode(<<0, 0, 0, 13, 16, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 64, 0>>) ==
+               {:ok, msg, <<>>}
+    end
+
+    test "allowed-fast carries a 4-byte piece index under id 17" do
+      assert PeerMessage.encode(%AllowedFast{index: 9}) == {:ok, <<0, 0, 0, 5, 17, 0, 0, 0, 9>>}
+
+      assert PeerMessage.decode(<<0, 0, 0, 5, 17, 0, 0, 0, 9>>) ==
+               {:ok, %AllowedFast{index: 9}, <<>>}
+    end
+
+    property "fast messages round-trip" do
+      check all(
+              msg <-
+                one_of([
+                  map(integer(0..1000), &%Suggest{index: &1}),
+                  constant(%HaveAll{}),
+                  constant(%HaveNone{}),
+                  map(
+                    tuple({integer(0..1000), integer(0..1000), integer(1..16_384)}),
+                    fn {i, b, l} -> %Reject{index: i, begin: b, length: l} end
+                  ),
+                  map(integer(0..1000), &%AllowedFast{index: &1})
+                ])
+            ) do
+        assert {:ok, bin} = PeerMessage.encode(msg)
+        assert PeerMessage.decode(bin) == {:ok, msg, <<>>}
+      end
+    end
   end
 end

@@ -1,8 +1,8 @@
 defmodule HandshakeTest do
   use ExUnit.Case
 
-  # Our reserved bits: BEP-10 extension bit set, like every serialize.
-  @extensions <<0, 0, 0, 0, 0, 0x10, 0, 0>>
+  # Our reserved bits: BEP-10 extension and BEP-6 fast bits, like every serialize.
+  @extensions <<0, 0, 0, 0, 0, 0x10, 0, 0x04>>
 
   test "correctly serializes the handshake" do
     peer_id = "ffffffffffffffffffff"
@@ -48,11 +48,25 @@ defmodule HandshakeTest do
 
   test "advertises extension-protocol support in the reserved bits" do
     # BEP-10: bit 20 from the right, i.e. reserved_byte[5] & 0x10.
+    # BEP-6 fast: third least significant bit of the last byte.
     peer_id = "ffffffffffffffffffff"
     info_hash = "eeeeeeeeeeeeeeeeeeee"
     bytes = Handshake.init(info_hash, peer_id) |> Handshake.serialize()
     <<19, _::binary-size(19), reserved::binary-size(8), _::binary>> = bytes
-    assert reserved == <<0, 0, 0, 0, 0, 0x10, 0, 0>>
+    assert reserved == <<0, 0, 0, 0, 0, 0x10, 0, 0x04>>
+  end
+
+  test "exposes the peer's fast-extension bit" do
+    peer_id = "ffffffffffffffffffff"
+    info_hash = "eeeeeeeeeeeeeeeeeeee"
+    reserved = <<0, 0, 0, 0, 0, 0x10, 0, 0x04>>
+
+    result =
+      <<19>> <> "BitTorrent protocol" <> reserved <> info_hash <> peer_id
+
+    assert {:ok, hs} = Handshake.deserialize(result)
+    assert Handshake.supports_fast?(hs)
+    refute Handshake.supports_fast?(%Handshake{info_hash: info_hash, peer_id: peer_id})
   end
 
   test "exposes the peer's reserved bits" do
