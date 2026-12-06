@@ -1,0 +1,126 @@
+defmodule TorrentClient.PieceScheduler do
+  @moduledoc """
+  Pure piece selection across peers and webseeds: strict connection
+  affinity first (a connected holder wins — no new handshake), then
+  rarest-first, then endgame duplication, with webseed as last resort.
+  Reported holders beat optimistic unknowns within each connection
+  class, ties go to caller order then lowest index.
+
+  `PeerSource.select/3` delegates here with every peer unconnected, so
+  the legacy seam keeps its exact behavior.
+  """
+
+  @type peer_info :: %{
+          required(:peer) => term(),
+          required(:held) => MapSet.t() | nil,
+          required(:missing) => MapSet.t(),
+          required(:failures) => non_neg_integer(),
+          optional(:connected) => boolean()
+        }
+
+  @type webseed :: %{required(:available) => boolean(), required(:skipped) => MapSet.t()}
+
+  @doc """
+  Best assignment for the current plan, or `:none`. Returns the updated
+  download plan alongside the assignment so the in-flight mark lands
+  exactly once, for peers and webseeds alike.
+  """
+  @spec select(DownloadState.t(), [peer_info()], webseed()) ::
+          {:peer, term(), non_neg_integer(), DownloadState.t()}
+          | {:webseed, non_neg_integer(), DownloadState.t()}
+          | :none
+  def select(download, peers, webseed) do
+    outstanding = DownloadState.outstanding(download)
+
+    tallies =
+      for index <- outstanding, into: %{} do
+        {index, tally(peers, index, webseed)}
+      end
+
+    counts = Map.new(tallies, fn {index, {count, _}} -> {index, count} end)
+    pick(download, counts, tallies, webseed)
+  end
+
+  defp pick(download, counts, holders, webseed) do
+    case DownloadState.assign(download, counts) do
+      {:ok, index, download} ->
+        case Map.get(holders, index) do
+          {_, peer} when not is_nil(peer) ->
+            {:peer, peer, index, download}
+
+          _ ->
+            webseed_fallback(download, webseed)
+        end
+
+      {:error, _} ->
+        webseed_fallback(download, webseed)
+    end
+  end
+
+  defp webseed_fallback(download, %{available: true, skipped: skipped}) do
+    found =
+      download
+      |> DownloadState.needed()
+      |> MapSet.to_list()
+      |> Enum.sort()
+      |> Enum.find(&(not MapSet.member?(skipped, &1)))
+
+    case found do
+      nil ->
+        :none
+
+      index ->
+        case DownloadState.assign(download, %{index => 1}) do
+          {:ok, _index, download} -> {:webseed, index, download}
+          {:error, _} -> :none
+        end
+    end
+  end
+
+  defp webseed_fallback(_download, _webseed), do: :none
+
+  # Reported-connected holders first, then reported dials, then
+  # optimistic-connected, then optimistic dials; caller order within a
+  # class. Demoted peers (failed without reporting while a webseed could
+  # serve) read as unable.
+  defp tally(peers, index, webseed) do
+    {count, best, _rank} =
+      Enum.reduce(peers, {0, nil, nil}, &tally_peer(&1, &2, index, webseed))
+
+    {count, best}
+  end
+
+  defp tally_peer(peer, {count, best, rank}, index, webseed) do
+    if can_serve?(peer, index, webseed) do
+      peer_rank = {reported_rank(peer), connected_rank(peer)}
+
+      if is_nil(best) or peer_rank < rank do
+        {count + 1, peer.peer, peer_rank}
+      else
+        {count + 1, best, rank}
+      end
+    else
+      {count, best, rank}
+    end
+  end
+
+  defp reported_rank(%{held: nil}), do: 1
+  defp reported_rank(_peer), do: 0
+
+  defp connected_rank(peer), do: if(Map.get(peer, :connected, false), do: 0, else: 1)
+
+  defp can_serve?(%{held: nil} = peer, index, webseed) do
+    not MapSet.member?(peer.missing, index) and
+      not (peer.failures >= 1 and webseed_viable?(webseed, index))
+  end
+
+  defp can_serve?(%{held: held} = peer, index, _webseed) do
+    MapSet.member?(held, index) and not MapSet.member?(peer.missing, index)
+  end
+
+  defp webseed_viable?(%{available: true, skipped: skipped}, index) do
+    not MapSet.member?(skipped, index)
+  end
+
+  defp webseed_viable?(_webseed, _index), do: false
+end

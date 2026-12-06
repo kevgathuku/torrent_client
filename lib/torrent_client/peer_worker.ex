@@ -3,10 +3,15 @@ defmodule TorrentClient.PeerWorker do
   Unnamed peer GenServer: downloads one assigned piece over the BEP-3 wire.
 
   Owned one-for-one by `TorrentClient.PeerSupervisor`; never registered, so
-  many workers share one node. The worker performs no retries itself — any
-  connect, handshake, or protocol failure stops the process and the
-  coordinator requeues the piece and reassigns within its own budgets
-  (temporary child: never restarted, `:normal` or otherwise).
+  many workers share one node. One worker owns one peer connection and
+  serves many pieces in sequence: after each verified write it reports
+  completion and idles on the open socket (BEP-3 keepalive pace, 120 s
+  default) until the coordinator assigns the next piece, so a torrent
+  costs handshakes per peer, not per piece. The worker performs no
+  retries itself — any connect, handshake, or protocol failure stops the
+  process and the coordinator requeues the piece and reassigns within
+  its own budgets (temporary child: never restarted, `:normal` or
+  otherwise).
 
   Wire posture, per the ticket: assume choked until unchoked (requests go
   out only while unchoked), send `Interested` + `Unchoke` once the handshake
@@ -48,6 +53,12 @@ defmodule TorrentClient.PeerWorker do
   @piece_timeout 30_000
   @first_byte_timeout 5_000
   @max_consecutive_timeouts 3
+  # BEP-3 § keepalive pace: an idle connection still idle-closes rather
+  # than leaking when the swarm moves on.
+  @idle_timeout 120_000
+  # Idle connections still speak BEP-3: poll buffered Haves and
+  # keepalives this often so availability never goes stale mid-idle.
+  @idle_poll_ms 1_000
 
   @doc """
   Start an unnamed worker downloading `piece_index` from `peer`.
@@ -64,7 +75,9 @@ defmodule TorrentClient.PeerWorker do
   `:encryption` (`:plaintext` default;
   `:prefer_mse` tries the MSE/PE encrypted handshake and falls back to
   plaintext on a fresh connection when the peer speaks none;
-  `:require_mse` fails closed instead), `:recv_timeout` ms (default
+  `:require_mse` fails closed instead), `:idle_timeout` ms of assignment
+  silence before an idle worker closes its connection (default
+  #{@idle_timeout}), `:recv_timeout` ms (default
   #{@recv_timeout}). Pipeline: up to `:max_inflight` outstanding block
   requests (default #{@max_inflight}), adapting to the peer by additive
   increase / multiplicative decrease (one more outstanding block per
@@ -133,6 +146,10 @@ defmodule TorrentClient.PeerWorker do
       first_byte_timeout: Keyword.get(opts, :first_byte_timeout, @first_byte_timeout),
       pipeline: PeerPipeline.init(Keyword.get(opts, :max_inflight, @max_inflight)),
       report_to: Keyword.get(opts, :report_to, nil),
+      report_ref: monitor_report(Keyword.get(opts, :report_to, nil)),
+      idle_timeout: Keyword.get(opts, :idle_timeout, @idle_timeout),
+      idle_since: nil,
+      idle_buf: <<>>,
       socket: nil,
       deadline_at: nil,
       served_at: nil,
@@ -154,6 +171,150 @@ defmodule TorrentClient.PeerWorker do
       end
     else
       {:stop, :invalid_encryption}
+    end
+  end
+
+  # Persistent connection: assignments arrive while idle on the open
+  # socket. Busy workers ignore them (the coordinator never double-books,
+  # so one is a bug, not a queue). Idle cancels are stale endgame echoes.
+  # The catch-all keeps the loop tolerant: unknown casts must not crash
+  # a connection holding verified-adjacent progress.
+  @impl true
+  def handle_info({:assign_piece, index, hash}, %{piece_index: nil} = state) do
+    ack(state.report_to, {:assign_accepted, self(), index})
+
+    case Torrent.piece_span(state.info, index) do
+      {:ok, {_offset, size}} ->
+        now = state.clock.monotonic_ms()
+
+        serve(%{
+          state
+          | piece_index: index,
+            piece_hash: hash,
+            blocks: split_blocks(size),
+            inflight: [],
+            received: %{},
+            served_at: now,
+            deadline_at: now + state.piece_timeout,
+            last_send_at: now,
+            idle_since: nil,
+            idle_buf: <<>>
+        })
+
+      {:error, _} ->
+        {:stop, :invalid_piece, state}
+    end
+  end
+
+  def handle_info({:assign_piece, _index, _hash}, state) do
+    Logger.debug("PeerWorker ignoring assignment while busy")
+    {:noreply, state}
+  end
+
+  def handle_info({:cancel_piece, _index}, %{piece_index: nil} = state) do
+    {:noreply, state}
+  end
+
+  # Idle connections still read: a Have arriving mid-idle updates
+  # availability (clearing misses) instead of rotting in TCP buffers.
+  # Stale polls (assignment landed first) are ignored.
+  def handle_info(:idle_poll, %{piece_index: nil} = state) do
+    if state.clock.monotonic_ms() - state.idle_since >= state.idle_timeout do
+      {:stop, :normal, state}
+    else
+      case poll_once(state) do
+        {:continue, state} -> {:noreply, schedule_idle_poll(state)}
+        {:stop, reason, state} -> {:stop, reason, state}
+      end
+    end
+  end
+
+  def handle_info(:idle_poll, state) do
+    {:noreply, state}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{report_ref: ref} = state) do
+    {:stop, :normal, state}
+  end
+
+  def handle_info(_message, state) do
+    {:noreply, state}
+  end
+
+  defp ack(nil, _message), do: :ok
+  defp ack(pid, message), do: send(pid, message)
+
+  # The coordinator owns retry policy, so a worker never outlives it:
+  # when the owner goes away the connection closes instead of idling
+  # against a dead report address (the late-connecting endgame loser
+  # would otherwise hold its socket open forever).
+  defp monitor_report(nil), do: nil
+  defp monitor_report(pid) when is_pid(pid), do: Process.monitor(pid)
+
+  defp schedule_idle_poll(state) do
+    Process.send_after(self(), :idle_poll, @idle_poll_ms)
+    state
+  end
+
+  # One non-blocking pump of buffered wire bytes: read whatever is
+  # available without waiting, split complete frames, and fold posture
+  # messages into availability. Data messages are dropped — nothing was
+  # requested (an endgame-raced Piece may still be in flight) — and
+  # malformed bytes stop fail-closed.
+  defp poll_once(state) do
+    case idle_recv(state) do
+      {:ok, data, state} -> consume_idle(%{state | idle_buf: state.idle_buf <> data})
+      {:error, :timeout} -> {:continue, state}
+      {:error, reason} -> {:stop, reason, state}
+    end
+  end
+
+  defp idle_recv(state) do
+    case state.sock.recv(state.socket, 0, 0) do
+      {:ok, data} -> decrypt(data, state)
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp consume_idle(%{idle_buf: buf} = state) when byte_size(buf) < 4 do
+    {:continue, state}
+  end
+
+  defp consume_idle(%{idle_buf: buf} = state) do
+    <<frame_len::32-big, _::binary>> = buf
+
+    cond do
+      frame_len == 0 ->
+        <<_::32, rest::binary>> = buf
+        consume_idle(%{state | idle_buf: rest})
+
+      byte_size(buf) < 4 + frame_len ->
+        {:continue, state}
+
+      true ->
+        {frame, rest} = :erlang.split_binary(buf, 4 + frame_len)
+
+        case PeerMessage.decode(frame) do
+          {:ok, message, _} -> idle_dispatch(%{state | idle_buf: rest}, message)
+          {:error, reason} -> {:stop, reason, state}
+        end
+    end
+  end
+
+  defp idle_dispatch(state, %KeepAlive{}), do: consume_idle(state)
+  defp idle_dispatch(state, %Piece{}), do: consume_idle(state)
+  defp idle_dispatch(state, %Request{}), do: consume_idle(state)
+  defp idle_dispatch(state, %Cancel{}), do: consume_idle(state)
+
+  defp idle_dispatch(state, message) do
+    case PeerState.handle(state.peer_state, message) do
+      {:ok, peer_state} ->
+        state = track(%{state | peer_state: peer_state}, message)
+        report_availability(state, message)
+        consume_idle(state)
+
+      {:error, reason} ->
+        {:stop, reason, state}
     end
   end
 
@@ -383,14 +544,16 @@ defmodule TorrentClient.PeerWorker do
   # normally when a seen bitfield proves the peer lacks our piece, else
   # fill the pipeline and wait for answers. The cancel drain runs first
   # so an endgame loser stops even while blocks are still arriving: the
-  # non-{:cont, _} passthrough keeps every callback return valid.
+  # non-{:cont, _} passthrough keeps every callback return valid. The
+  # owner DOWN drains here too, so a worker whose coordinator died
+  # mid-piece stops at the next loop turn instead of serving the void.
   defp serve(state) do
     with {:cont, state} <- drain_cancel(state) do
       cond do
         complete?(state) -> verify_and_write(state)
         first_byte_due?(state) -> give_up(state)
         deadline_exceeded?(state) -> give_up(state)
-        known_missing?(state) -> {:stop, :normal, state}
+        known_missing?(state) -> miss_and_idle(state)
         true -> fill_pipeline(state)
       end
     end
@@ -401,8 +564,11 @@ defmodule TorrentClient.PeerWorker do
   # are picked up here, once per loop iteration (keepalives keep a
   # stalled peer iterating).
   defp drain_cancel(state) do
+    ref = state.report_ref
+
     receive do
       {:cancel_piece, index} -> cancel_inflight(state, index)
+      {:DOWN, ^ref, :process, _pid, _reason} when not is_nil(ref) -> {:stop, :normal, state}
     after
       0 -> {:cont, state}
     end
@@ -435,6 +601,34 @@ defmodule TorrentClient.PeerWorker do
   defp known_missing?(state) do
     state.bitfield_seen and state.inflight == [] and next_block(state) != nil and
       state.piece_index not in PeerState.available_indices(state.peer_state)
+  end
+
+  # A seen bitfield proving the peer lacks this piece is a routing fact,
+  # not a connection failure: publish the miss and idle on the open
+  # socket for the next assignment instead of burning a handshake.
+  defp miss_and_idle(state) do
+    report(state, {:piece_missing, self(), state.piece_index})
+    become_idle(state)
+  end
+
+  # The connection outlives the piece: keep bitfield, pipeline EWMA,
+  # and choke posture, drop per-piece assembly, and poll posture
+  # messages while idle so Haves never go stale. The poll re-arms
+  # itself; the deadline closes connections the swarm abandoned.
+  defp become_idle(state) do
+    state = %{
+      state
+      | piece_index: nil,
+        piece_hash: nil,
+        blocks: [],
+        inflight: [],
+        received: %{},
+        deadline_at: nil,
+        idle_since: state.clock.monotonic_ms(),
+        idle_buf: <<>>
+    }
+
+    {:noreply, schedule_idle_poll(state)}
   end
 
   # Give up with the missing set published: the report lets the coordinator
@@ -545,13 +739,16 @@ defmodule TorrentClient.PeerWorker do
   defp handle_posture(state, message) do
     case PeerState.handle(state.peer_state, message) do
       {:ok, peer_state} ->
-        # A fresh unchoke re-arms the pipeline: peers may drop requests on
-        # choke, and duplicate blocks are idempotent.
-        inflight = if match?(%Unchoke{}, message), do: [], else: state.inflight
+        # Only a choke→unchoke transition re-arms the pipeline: the peer
+        # drops our requests across a choke, but a redundant unchoke must
+        # not discard outstanding requests — their answers would arrive
+        # as unexpected blocks, fatal to the next piece on a persistent
+        # connection. The same transition gates fresh patience, so
+        # unchoke spam cannot stall the deadline forever.
+        transitioned = match?(%Unchoke{}, message) and state.peer_state.peer_choking
+        inflight = if transitioned, do: [], else: state.inflight
         state = %{state | peer_state: peer_state, inflight: inflight}
-        # An unchoke grants fresh patience: timeouts measure a peer that
-        # had its chance and sent nothing, not one still waiting for it.
-        state = if match?(%Unchoke{}, message), do: fresh_window(state), else: state
+        state = if transitioned, do: fresh_window(state), else: state
         report_availability(state, message)
         serve(state)
 
@@ -589,6 +786,10 @@ defmodule TorrentClient.PeerWorker do
       report(state, {:block_progress, index})
       serve(%{state | inflight: List.keydelete(state.inflight, begin, 0)})
     else
+      Logger.debug(
+        "Unexpected piece #{index}@#{begin}+#{byte_size(block)} for piece #{state.piece_index}"
+      )
+
       {:stop, :unexpected_piece, state}
     end
   end
@@ -614,7 +815,7 @@ defmodule TorrentClient.PeerWorker do
       :ok ->
         Logger.debug("Piece #{state.piece_index} verified and written")
         report(state, {:piece_complete, self(), state.piece_index})
-        {:stop, :normal, state}
+        become_idle(state)
 
       {:error, reason} ->
         {:stop, {:disk_error, reason}, state}

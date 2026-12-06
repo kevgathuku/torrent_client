@@ -58,7 +58,7 @@ defmodule TorrentClient.Session do
   (monotonic-ms impl driving DHT timing), plus
   coordinator pass-throughs
   (`:max_peers`, `:max_inflight`, `:recv_timeout`, `:piece_timeout`,
-  `:watchdog_timeout`, `:encryption`, `:transport`).
+  `:idle_timeout`, `:watchdog_timeout`, `:encryption`, `:transport`).
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -152,6 +152,7 @@ defmodule TorrentClient.Session do
            :max_inflight,
            :recv_timeout,
            :piece_timeout,
+           :idle_timeout,
            :watchdog_timeout,
            :webseed_http,
            :encryption,

@@ -7,6 +7,12 @@ in `.agents/skills/` and are not tracked here.)
 
 ### Added
 
+- Persistent peer connections: one worker holds one peer connection across many pieces (idle between assignments with keepalive/Have polling), so torrents cost handshakes per peer instead of per piece. Assignment prefers idle connected holders (new pure `PieceScheduler`: connection affinity, then rarest-first, then endgame), and the default peer cap rises from 4 to 50.
+
+### Fixed
+
+- A redundant unchoke no longer discards outstanding block requests: only a real choke-to-unchoke transition re-arms the pipeline, so duplicate requests (and their stale answers landing on the next piece) stop happening on persistent connections.
+
 - OTP Application with Registry plus session supervisor; per-identity addressing ends the named-singleton trap.
 - Network, disk, and clock effect seams (behaviours + Mox doubles); workers take impls via start opts.
 - BEP-3 peer wire codec: per-message structs, length-prefixed encode/decode with error envelopes, 16 KiB cap, IPv4/IPv6 compact parsing.

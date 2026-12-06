@@ -69,9 +69,11 @@ defmodule CoordinatorTest do
     {listen, port}
   end
 
+  # Generous frame budget: persistent workers idle on open connections,
+  # so seconds of wire silence are routine, not a failure signal.
   defp recv_frame(sock) do
-    with {:ok, <<length::32-big>>} <- :gen_tcp.recv(sock, 4, 5_000),
-         {:ok, payload} <- :gen_tcp.recv(sock, length, 5_000) do
+    with {:ok, <<length::32-big>>} <- :gen_tcp.recv(sock, 4, 30_000),
+         {:ok, payload} <- :gen_tcp.recv(sock, length, 30_000) do
       PeerMessage.decode(<<length::32-big, payload::binary>>)
     end
   end
@@ -896,10 +898,10 @@ defmodule CoordinatorTest do
 
   # -- poison peers --------------------------------------------------------
 
-  test "completed worker is forgotten before the next assignment", ctx do
-    # Single peer forces sequential pieces: each completion's DOWN lands
-    # while the coordinator is still working, exercising the verified
-    # exit path (parallel completions usually outrun their DOWNs).
+  test "persistent worker is reused for the next assignment", ctx do
+    # Single peer serves both pieces over one connection: the first
+    # completion idles the worker instead of exiting, and the next
+    # assignment reuses the open handshake (one accept total).
     parent = self()
     {listen, port} = listen!()
 
@@ -916,7 +918,6 @@ defmodule CoordinatorTest do
     assert_receive {:torrent_complete, _}, 15_000
     assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 15_000
     assert_receive {:accepted, ^port}, 5_000
-    assert_receive {:accepted, ^port}, 5_000
     refute_received {:accepted, _}
     assert {:ok, Enum.at(ctx.data, 0)} == Disk.read_piece(ctx.base, ctx.info, 0)
     assert {:ok, Enum.at(ctx.data, 1)} == Disk.read_piece(ctx.base, ctx.info, 1)
@@ -928,14 +929,15 @@ defmodule CoordinatorTest do
     {listen2, port2} = listen!()
 
     # p1 only has piece 1: the worker assigned piece 0 learns that from
-    # a KeepAlive-driven loop and exits normally without requesting.
+    # a KeepAlive-driven loop, reports the miss, and idles on the open
+    # connection for a piece p1 actually holds.
     spawn(fn ->
       {:ok, sock} = :gen_tcp.accept(listen1, 5_000)
       send(parent, {:accepted, port1})
       seed_greet(sock, ctx.info_hash, <<0b01000000>>)
       send_message(sock, %Unchoke{})
       send_message(sock, %PeerMessage.KeepAlive{})
-      :gen_tcp.recv(sock, 0, 30_000)
+      serve_all(sock, ctx.data)
     end)
 
     spawn(fn ->
@@ -954,9 +956,9 @@ defmodule CoordinatorTest do
 
     assert_receive {:torrent_complete, _}, 15_000
     assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 15_000
-    # p1 served one connection (the rerouted piece went to p2 twice).
+    # One handshake per peer: p1's idle connection takes the piece it
+    # holds, and p2 serves the rerouted piece on its own connection.
     assert_receive {:accepted, ^port1}, 5_000
-    assert_receive {:accepted, ^port2}, 5_000
     assert_receive {:accepted, ^port2}, 5_000
     refute_received {:accepted, _}
   end
@@ -965,8 +967,8 @@ defmodule CoordinatorTest do
     # p1 lacks piece 0 at first, so it is recorded missing; while p1
     # works on piece 2 it announces piece 0 via Have. Only p1 ever holds
     # piece 0, so without clearing, the swarm would exhaust instead of
-    # completing. Later connections see the gained piece in the
-    # bitfield itself, like a real peer would advertise it.
+    # completing. The worker idles on its open connection throughout:
+    # the buffered Have replays on the next assignment.
     {listen1, port1} = listen!()
     {listen2, port2} = listen!()
 
@@ -975,19 +977,20 @@ defmodule CoordinatorTest do
     info = %{:"piece length" => 16_384, name: "gain.bin", length: 3 * 16_384}
     :ok = Disk.init_layout(ctx.base, info)
 
-    {:ok, has_zero} = Agent.start_link(fn -> false end)
-    parent = self()
-
     spawn(fn ->
       {:ok, sock} = :gen_tcp.accept(listen1, 5_000)
-      # First connection: piece 0 genuinely missing. The worker exits
-      # on the bitfield without requesting (nothing to wait for).
+      # First view: piece 0 genuinely missing. The worker reports the
+      # miss and idles instead of closing.
       seed_greet(sock, ctx.info_hash, <<0b01100000>>)
       send_message(sock, %Unchoke{})
       send_message(sock, %PeerMessage.KeepAlive{})
-      {:error, :closed} = :gen_tcp.recv(sock, 0, 10_000)
-      Agent.update(has_zero, fn _ -> true end)
-      gain_loop(listen1, ctx, data, has_zero, parent, port1)
+      # The gain lands with the first real request: the worker is
+      # mid-serve, so the Have replays inline and clears the miss
+      # deterministically (no sleep races the millisecond serves).
+      {:ok, %Request{} = req, <<>>} = recv_frame(sock)
+      send_message(sock, %Have{index: 0})
+      serve_request(sock, data, req)
+      serve_all(sock, data)
     end)
 
     # Accept loop, not a single accept: watchdog restarts and retries
@@ -1036,28 +1039,6 @@ defmodule CoordinatorTest do
         end)
 
         gain_peer_loop(listen, ctx, data)
-
-      {:error, _} ->
-        :ok
-    end
-  end
-
-  # Serves every request instantly. The bitfield reflects whether the
-  # peer has gained piece 0 yet; mid-download Have announcements
-  # exercise the coordinator's missing-cleared path.
-  defp gain_loop(listen, ctx, data, has_zero, parent, port) do
-    case :gen_tcp.accept(listen, 15_000) do
-      {:ok, sock} ->
-        send(parent, {:accepted, port})
-
-        spawn(fn ->
-          bits = if Agent.get(has_zero, & &1), do: <<0b11100000>>, else: <<0b01100000>>
-          seed_greet(sock, ctx.info_hash, bits)
-          if Agent.get(has_zero, & &1), do: send_message(sock, %Have{index: 0})
-          serve_all(sock, data)
-        end)
-
-        gain_loop(listen, ctx, data, has_zero, parent, port)
 
       {:error, _} ->
         :ok
