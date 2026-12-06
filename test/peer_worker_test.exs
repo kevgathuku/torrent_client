@@ -226,7 +226,21 @@ defmodule PeerWorkerTest do
     {:ok, %Interested{}, <<>>} = recv_frame(sock)
     {:ok, %Unchoke{}, <<>>} = recv_frame(sock)
     :ok = expect_ext_hs(sock)
+    # Single-piece fixtures here: the allowed-fast set is one frame.
+    :ok = expect_allowed_fast(sock, info_hash, 1)
     sock
+  end
+
+  # The worker offers the canonical BEP-6 set right after its ext
+  # handshake; the seed pins the exact frames, not just the count.
+  defp expect_allowed_fast(sock, info_hash, piece_count) do
+    expected = TorrentClient.FastSet.generate({127, 0, 0, 1}, info_hash, piece_count)
+
+    Enum.each(expected, fn index ->
+      {:ok, %AllowedFast{index: ^index}, <<>>} = recv_frame(sock)
+    end)
+
+    :ok
   end
 
   # Same wire greeting without any bitfield: BEP-6 HaveAll/None
@@ -238,8 +252,10 @@ defmodule PeerWorkerTest do
     {:ok, %Interested{}, <<>>} = recv_frame(sock)
     {:ok, %Unchoke{}, <<>>} = recv_frame(sock)
     :ok = expect_ext_hs(sock)
+    :ok = expect_allowed_fast(sock, info_hash, 1)
     sock
   end
+
 
   defp serve_piece(sock, data) do
     {:ok, %Request{index: 0, begin: begin, length: length}, <<>>} = recv_frame(sock)
@@ -299,6 +315,7 @@ defmodule PeerWorkerTest do
         [
           :ok,
           {:ok, peer_hs},
+          :ok,
           :ok,
           :ok,
           :ok,
@@ -638,6 +655,7 @@ defmodule PeerWorkerTest do
       {:ok, %Interested{}, <<>>} = recv_frame(sock)
       {:ok, %Unchoke{}, <<>>} = recv_frame(sock)
       :ok = expect_ext_hs(sock)
+      :ok = expect_allowed_fast(sock, info_hash, 1)
       send_message(sock, %Unchoke{})
 
       case :gen_tcp.recv(sock, 4, 1_000) do
@@ -671,6 +689,7 @@ defmodule PeerWorkerTest do
         :ok,
         :ok,
         :ok,
+        :ok,
         {:ok, <<0, 0, 0, 2>>},
         {:ok, <<5, 0b10000000>>},
         {:ok, <<0, 0, 0, 1>>},
@@ -698,6 +717,7 @@ defmodule PeerWorkerTest do
       ScriptSock.start([
         :ok,
         {:ok, peer_hs},
+        :ok,
         :ok,
         :ok,
         :ok,
@@ -975,6 +995,7 @@ defmodule PeerWorkerTest do
         {:ok, %Interested{}, <<>>} = recv_frame(sock)
         {:ok, %Unchoke{}, <<>>} = recv_frame(sock)
         :ok = expect_ext_hs(sock)
+        :ok = expect_allowed_fast(sock, info_hash, 1)
         send_message(sock, %Unchoke{})
         {:ok, %Request{index: 0, begin: 0, length: 16_384}, <<>>} = recv_frame(sock)
         send_message(sock, %Piece{index: 0, begin: 0, block: data})
@@ -1077,6 +1098,7 @@ defmodule PeerWorkerTest do
           :ok,
           :ok,
           :ok,
+          :ok,
           {:ok, <<0, 0, 0, 2>>},
           {:ok, <<5, 0b10000000>>},
           {:ok, <<0, 0, 0, 1>>},
@@ -1135,6 +1157,7 @@ defmodule PeerWorkerTest do
         ScriptSock.start([
           :ok,
           {:ok, peer_hs},
+          :ok,
           :ok,
           :ok,
           :ok,
@@ -1206,6 +1229,7 @@ defmodule PeerWorkerTest do
           :ok,
           :ok,
           :ok,
+          :ok,
           {:ok, <<0, 0, 0, 2>>},
           {:ok, <<5, 0b10000000>>},
           {:ok, <<0, 0, 0, 1>>},
@@ -1250,8 +1274,8 @@ defmodule PeerWorkerTest do
         )
       )
 
-    # Handshake, Interested, Unchoke, ext handshake go out before any request.
-    for _ <- 1..4, do: assert_receive({:sock_sent, _}, 1_000)
+    # Handshake, Interested, Unchoke, ext handshake, allowed-fast go out before any request.
+    for _ <- 1..5, do: assert_receive({:sock_sent, _}, 1_000)
     # Full depth first: all five blocks requested up front.
     assert_requests([0, 16_384, 32_768, 49_152, 65_536])
     # After the timeout only two go out (5 halved to 2): the worker
@@ -1310,6 +1334,7 @@ defmodule PeerWorkerTest do
       ScriptSock.start([
         :ok,
         {:ok, peer_hs},
+        :ok,
         :ok,
         :ok,
         :ok,
@@ -1384,6 +1409,7 @@ defmodule PeerWorkerTest do
         :ok,
         :ok,
         :ok,
+        :ok,
         {:ok, <<0, 0, 0, 2>>},
         {:ok, <<5, 0b10000000>>},
         {:ok, <<0, 0, 0, 1>>},
@@ -1448,7 +1474,7 @@ defmodule PeerWorkerTest do
       )
 
     # Our handshake, Interested, Unchoke, ext handshake precede requests.
-    for _ <- 1..4, do: assert_receive({:sock_sent, _}, 1_000)
+    for _ <- 1..5, do: assert_receive({:sock_sent, _}, 1_000)
     assert_requests(Enum.take(begins, 5))
     # Batched progress follows the receipt prefixes: reports land on
     # receipts 1 and 4, then 8, then 12 and 16 — early arrivals just
@@ -1486,7 +1512,7 @@ defmodule PeerWorkerTest do
       {:ok, bytes} = :gen_tcp.recv(sock, 68, 5_000)
       {:ok, %Handshake{info_hash: ^info_hash}} = Handshake.deserialize(bytes)
       send(parent, :accepted_once)
-      sock = greet(sock, info_hash, <<0b11000000>>, 2)
+      sock = greet_bits(sock, info_hash, <<0b11000000>>, 2)
       send_message(sock, %Unchoke{})
       serve_indexed_piece(sock, 0, Enum.at(data, 0))
       send(parent, :first_served)
@@ -1623,6 +1649,7 @@ defmodule PeerWorkerTest do
       {:ok, %Interested{}, <<>>} = recv_frame(sock)
       {:ok, %Unchoke{}, <<>>} = recv_frame(sock)
       :ok = expect_ext_hs(sock)
+      :ok = expect_allowed_fast(sock, info_hash, 2)
       send_message(sock, %Bitfield{bits: <<0b11000000>>})
       send_message(sock, %Unchoke{})
       {:ok, %Request{index: 0, begin: 0, length: 16_384}, <<>>} = recv_frame(sock)
@@ -1678,6 +1705,7 @@ defmodule PeerWorkerTest do
         [
           :ok,
           {:ok, peer_hs},
+          :ok,
           :ok,
           :ok,
           :ok,
@@ -1742,6 +1770,9 @@ defmodule PeerWorkerTest do
         [
           :ok,
           {:ok, peer_hs},
+          :ok,
+          :ok,
+          :ok,
           :ok,
           :ok,
           :ok,
@@ -1816,6 +1847,7 @@ defmodule PeerWorkerTest do
           :ok,
           :ok,
           :ok,
+          :ok,
           {:ok, <<0, 0, 0, 2>>},
           {:ok, <<5, 0b10000000>>},
           {:ok, <<0, 0, 0, 1>>},
@@ -1879,6 +1911,7 @@ defmodule PeerWorkerTest do
         [
           :ok,
           {:ok, peer_hs},
+          :ok,
           :ok,
           :ok,
           :ok,
@@ -1947,6 +1980,7 @@ defmodule PeerWorkerTest do
           :ok,
           :ok,
           :ok,
+          :ok,
           {:ok, <<0, 0, 0, 2>>},
           {:ok, <<5, 0b10000000>>},
           {:ok, <<0, 0, 0, 1>>},
@@ -2007,7 +2041,7 @@ defmodule PeerWorkerTest do
     <<part::binary-size(6), rest::binary>> = have
 
     spawn(fn ->
-      sock = listen |> accept_handshake(info_hash) |> greet(info_hash, <<0b11000000>>, 2)
+      sock = listen |> accept_handshake(info_hash) |> greet_bits(info_hash, <<0b11000000>>, 2)
       send_message(sock, %Unchoke{})
       {:ok, %Request{index: 0, begin: 0, length: 16_384}, <<>>} = recv_frame(sock)
       send_message(sock, %Piece{index: 0, begin: 0, block: Enum.at(data, 0)})
@@ -2116,6 +2150,8 @@ defmodule PeerWorkerTest do
           :ok,
           :ok,
           :ok,
+          :ok,
+          :ok,
           {:ok, <<0, 0, 0, 2>>},
           {:ok, <<5, 0b11000000>>},
           {:ok, <<0, 0, 0, 1>>},
@@ -2195,6 +2231,8 @@ defmodule PeerWorkerTest do
           :ok,
           :ok,
           :ok,
+          :ok,
+          :ok,
           {:ok, <<0, 0, 0, 2>>},
           {:ok, <<5, 0b11000000>>},
           {:ok, <<0, 0, 0, 1>>},
@@ -2269,6 +2307,9 @@ defmodule PeerWorkerTest do
         [
           :ok,
           {:ok, peer_hs},
+          :ok,
+          :ok,
+          :ok,
           :ok,
           :ok,
           :ok,
@@ -2353,6 +2394,7 @@ defmodule PeerWorkerTest do
           :ok,
           :ok,
           :ok,
+          :ok,
           {:ok, <<0, 0, 0, 2>>},
           {:ok, <<5, 0b10000000>>},
           {:ok, <<0, 0, 0, 1>>},
@@ -2406,12 +2448,13 @@ defmodule PeerWorkerTest do
     end
   end
 
-  defp greet(sock, info_hash, bits, _pieces) do
+  defp greet_bits(sock, info_hash, bits, pieces) do
     :ok = :gen_tcp.send(sock, Handshake.init(info_hash, @fake_id) |> Handshake.serialize())
     send_message(sock, %Bitfield{bits: bits})
     {:ok, %Interested{}, <<>>} = recv_frame(sock)
     {:ok, %Unchoke{}, <<>>} = recv_frame(sock)
     :ok = expect_ext_hs(sock)
+    :ok = expect_allowed_fast(sock, info_hash, pieces)
     sock
   end
 
@@ -2450,6 +2493,8 @@ defmodule PeerWorkerTest do
         # Our ext handshake advertises ut_metadata now that we hold it.
         {:ok, %PeerMessage.Extended{ext_id: 0, payload: ours}, <<>>} = recv_frame(sock)
         {:ok, %{"m" => %{"ut_metadata" => 1}}} = Bento.decode(ours)
+        # Single-piece fixture: the allowed-fast set is [0].
+        {:ok, %AllowedFast{index: 0}, <<>>} = recv_frame(sock)
         send_message(sock, %Unchoke{})
         serve_piece(sock, ctx.data)
         serve_piece(sock, ctx.data)
@@ -2643,6 +2688,29 @@ defmodule PeerWorkerTest do
           block: binary_part(ctx.data, rejected, rlen)
         })
 
+        {:error, :closed} = :gen_tcp.recv(sock, 4, 5_000)
+        send(parent, :seed_done)
+      end)
+
+      Process.flag(:trap_exit, true)
+      {:ok, pid} = PeerWorker.start_link(worker_opts(ctx, info_hash, port))
+
+      GenServer.stop(pid, :normal)
+      assert_receive {:EXIT, ^pid, :normal}, 5_000
+      assert_receive :seed_done, 5_000
+      assert {:ok, ctx.data} == Disk.read_piece(ctx.base, ctx.info, 0)
+    end
+
+    test "arm sends our allowed-fast set to starting peers", ctx do
+      info_hash = :crypto.strong_rand_bytes(20)
+      parent = self()
+      {listen, port} = listen!()
+
+      spawn(fn ->
+        sock = listen |> accept_handshake(info_hash) |> greet(info_hash)
+        send_message(sock, %Unchoke{})
+        serve_piece(sock, ctx.data)
+        serve_piece(sock, ctx.data)
         {:error, :closed} = :gen_tcp.recv(sock, 4, 5_000)
         send(parent, :seed_done)
       end)

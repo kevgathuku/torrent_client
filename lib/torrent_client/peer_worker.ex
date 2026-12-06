@@ -50,7 +50,7 @@ defmodule TorrentClient.PeerWorker do
     Unchoke
   }
 
-  alias TorrentClient.{Extension, Metadata, MSE, PeerPipeline, Transport}
+  alias TorrentClient.{Extension, FastSet, Metadata, MSE, PeerPipeline, Transport}
 
   @block_size 16_384
   @handshake_size 68
@@ -584,7 +584,8 @@ defmodule TorrentClient.PeerWorker do
          {:ok, %Handshake{info_hash: ^info_hash} = peer_hs} <- safe_deserialize(bytes),
          {:ok, state} <- send_message(state, %Interested{}),
          {:ok, state} <- send_message(state, %Unchoke{}),
-         {:ok, state} <- maybe_send_ext(state, peer_hs) do
+         {:ok, state} <- maybe_send_ext(state, peer_hs),
+         {:ok, state} <- send_allowed_fast(state, peer_hs) do
       {:ok, %{state | fast: Handshake.supports_fast?(peer_hs)}}
     else
       {:ok, %Handshake{}} -> {:error, :info_hash_mismatch}
@@ -602,6 +603,28 @@ defmodule TorrentClient.PeerWorker do
     if Handshake.supports_extensions?(peer_hs) do
       {:ok, payload} = Extension.encode_handshake(state.our_extensions)
       send_message(state, %Extended{ext_id: @ext_handshake_id, payload: payload})
+    else
+      {:ok, state}
+    end
+  end
+
+  # BEP-6: offer starting peers their allowed-fast set right after the
+  # handshake, while choked or not. Needs our piece count, which the
+  # assigned info always carries.
+  defp send_allowed_fast(state, peer_hs) do
+    if Handshake.supports_fast?(peer_hs) do
+      with {:ok, count} <- Torrent.piece_count(state.info) do
+        Enum.reduce_while(
+          FastSet.generate(state.peer.ip_tuple, state.info_hash, count),
+          {:ok, state},
+          fn index, {:ok, st} ->
+            case send_message(st, %AllowedFast{index: index}) do
+              {:ok, st} -> {:cont, {:ok, st}}
+              {:error, reason} -> {:halt, {:error, reason}}
+            end
+          end
+        )
+      end
     else
       {:ok, state}
     end

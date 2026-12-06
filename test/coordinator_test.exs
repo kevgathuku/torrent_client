@@ -36,7 +36,17 @@ defmodule CoordinatorTest do
 
   alias TorrentClient.{Disk, TorrentSupervisor}
 
-  alias PeerMessage.{Bitfield, Cancel, Extended, Have, Interested, Piece, Request, Unchoke}
+  alias PeerMessage.{
+    AllowedFast,
+    Bitfield,
+    Cancel,
+    Extended,
+    Have,
+    Interested,
+    Piece,
+    Request,
+    Unchoke
+  }
 
   @peer_id String.duplicate("C", 20)
   @seed_id String.duplicate("S", 20)
@@ -117,8 +127,12 @@ defmodule CoordinatorTest do
       {:ok, %Cancel{}, <<>>} ->
         serve_all(sock, data)
 
-      # The worker's BEP-10 handshake; pinned in peer_worker_test.
+      # The worker's BEP-10 handshake and allowed-fast offer; exact
+      # wire assertions stay in peer_worker_test.
       {:ok, %Extended{}, <<>>} ->
+        serve_all(sock, data)
+
+      {:ok, %AllowedFast{}, <<>>} ->
         serve_all(sock, data)
 
       {:error, _} ->
@@ -938,12 +952,14 @@ defmodule CoordinatorTest do
     end
   end
 
-  # First request, skipping the worker's BEP-10 handshake and other
-  # non-requests; exact request assertions stay in peer_worker_test.
+  # First request, skipping the worker's BEP-10 handshake,
+  # allowed-fast offer, and other non-requests; exact request
+  # assertions stay in peer_worker_test.
   defp recv_request(sock) do
     case recv_frame(sock) do
       {:ok, %Request{} = request, <<>>} -> {:ok, request}
       {:ok, %Extended{}, <<>>} -> recv_request(sock)
+      {:ok, %AllowedFast{}, <<>>} -> recv_request(sock)
       {:error, _} = err -> err
     end
   end
