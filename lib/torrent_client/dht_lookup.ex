@@ -23,7 +23,7 @@ defmodule TorrentClient.DhtLookup do
   total failure, never a crash.
   """
   @spec lookup(binary(), keyword()) ::
-          {:ok, %{peers: [Peer.t()], nodes: [tuple()], failed: [tuple()]}}
+          {:ok, %{started_at: integer(), peers: [Peer.t()], nodes: [tuple()], failed: [tuple()]}}
   def lookup(info_hash, opts \\ []) when byte_size(info_hash) == 20 do
     node_id = Keyword.get(opts, :node_id, Dht.generate_id())
     timeout = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
@@ -47,16 +47,16 @@ defmodule TorrentClient.DhtLookup do
         }
 
         {peers, learned, failed} =
-          walk(ctx, cands, MapSet.new(), MapSet.new(), MapSet.new(), MapSet.new(), 0)
+          walk(ctx, cands, MapSet.new(), [], [], [], 0)
 
         :gen_udp.close(sock)
 
         {:ok,
          %{
            started_at: started_at,
-           peers: MapSet.to_list(peers),
-           nodes: MapSet.to_list(learned),
-           failed: MapSet.to_list(failed)
+           peers: peers,
+           nodes: learned,
+           failed: failed
          }}
 
       {:error, _} ->
@@ -78,7 +78,7 @@ defmodule TorrentClient.DhtLookup do
       System.monotonic_time(:millisecond) >= ctx.deadline ->
         {peers, learned, failed}
 
-      MapSet.size(peers) >= @target_peers ->
+      length(peers) >= @target_peers ->
         {peers, learned, failed}
 
       true ->
@@ -96,7 +96,7 @@ defmodule TorrentClient.DhtLookup do
               queried,
               peers,
               learned,
-              MapSet.union(failed, round_failed),
+              failed ++ round_failed,
               rounds + 1
             )
         end
@@ -146,7 +146,7 @@ defmodule TorrentClient.DhtLookup do
         min(ctx.deadline, System.monotonic_time(:millisecond) + @round_recv_ms)
       )
 
-    {cands, queried, peers, learned, MapSet.new(Map.values(pending))}
+    {cands, queried, peers, learned, Map.values(pending)}
   end
 
   defp collect(_sock, pending, cands, peers, learned, _deadline) when map_size(pending) == 0 do
@@ -200,7 +200,8 @@ defmodule TorrentClient.DhtLookup do
   defp sharpen(cands, _endpoint, _id), do: cands
 
   defp learn_sender(learned, %{"id" => id}, {ip, port}) when byte_size(id) == 20 do
-    MapSet.put(learned, {:node, id, ip, port})
+    node = {:node, id, ip, port}
+    if node in learned, do: learned, else: [node | learned]
   end
 
   defp learn_sender(learned, _r, _endpoint), do: learned
@@ -223,7 +224,9 @@ defmodule TorrentClient.DhtLookup do
 
     case Dht.decode_peers(:erlang.iolist_to_binary(binaries)) do
       {:ok, found} ->
-        Enum.reduce(Peer.filter_usable(found), peers, &MapSet.put(&2, &1))
+        Enum.reduce(Peer.filter_usable(found), peers, fn peer, acc ->
+          if peer in acc, do: acc, else: [peer | acc]
+        end)
 
       {:error, _} ->
         peers

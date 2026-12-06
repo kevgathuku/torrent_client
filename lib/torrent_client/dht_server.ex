@@ -116,16 +116,12 @@ defmodule TorrentClient.DhtServer do
       end)
 
     table =
-      Enum.reduce(failed, table, fn
-        {ip, port}, table when is_tuple(ip) and is_integer(port) ->
-          if Map.get(last_seen, {ip, port}, -1) < started_at do
-            drop_endpoint(table, ip, port)
-          else
-            table
-          end
-
-        _garbage, table ->
+      Enum.reduce(failed, table, fn {ip, port}, table ->
+        if Map.get(last_seen, {ip, port}, -1) < started_at do
+          drop_endpoint(table, ip, port)
+        else
           table
+        end
       end)
 
     state = %{
@@ -286,6 +282,4 @@ defmodule TorrentClient.DhtServer do
       {:full, table} -> table
     end
   end
-
-  defp learn_table(table, _garbage), do: table
 end
