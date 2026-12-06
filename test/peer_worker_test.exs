@@ -187,6 +187,14 @@ defmodule PeerWorkerTest do
     PeerMessage.decode(<<length::32-big, payload::binary>>)
   end
 
+  # The worker's BEP-10 handshake follows Unchoke to every supporting
+  # peer; scripts asserting exact wire order consume it here.
+  defp expect_ext_hs(sock) do
+    {:ok, %PeerMessage.Extended{ext_id: 0, payload: ours}, <<>>} = recv_frame(sock)
+    {:ok, _} = TorrentClient.Extension.decode_handshake(ours)
+    :ok
+  end
+
   defp send_message(sock, message) do
     {:ok, bytes} = PeerMessage.encode(message)
     :ok = :gen_tcp.send(sock, bytes)
@@ -199,11 +207,17 @@ defmodule PeerWorkerTest do
     sock
   end
 
-  defp greet(sock, info_hash) do
+  # BEP-10 greeting: the seed advertises ext_map, then consumes the
+  # worker's ext handshake (shape asserted; our announced map is
+  # ffa.8's business once extensions exist).
+  defp greet(sock, info_hash, ext_map \\ %{}) do
     :ok = :gen_tcp.send(sock, Handshake.init(info_hash, @fake_id) |> Handshake.serialize())
     send_message(sock, %Bitfield{bits: <<0b10000000>>})
+    {:ok, payload} = TorrentClient.Extension.encode_handshake(ext_map)
+    send_message(sock, %PeerMessage.Extended{ext_id: 0, payload: payload})
     {:ok, %Interested{}, <<>>} = recv_frame(sock)
     {:ok, %Unchoke{}, <<>>} = recv_frame(sock)
+    :ok = expect_ext_hs(sock)
     sock
   end
 
@@ -265,6 +279,7 @@ defmodule PeerWorkerTest do
         [
           :ok,
           {:ok, peer_hs},
+          :ok,
           :ok,
           :ok,
           {:ok, <<0, 0, 0, 2>>},
@@ -338,6 +353,100 @@ defmodule PeerWorkerTest do
 
     Process.flag(:trap_exit, true)
     {:ok, pid} = PeerWorker.start_link(worker_opts(ctx, info_hash, port))
+
+    assert Process.alive?(pid)
+    GenServer.stop(pid, :normal)
+    assert_receive {:EXIT, ^pid, :normal}, 5_000
+    assert_receive :seed_done, 5_000
+    assert {:ok, ctx.data} == Disk.read_piece(ctx.base, ctx.info, 0)
+  end
+
+  test "exchanges ext handshakes with a supporting peer", ctx do
+    info_hash = :crypto.strong_rand_bytes(20)
+    parent = self()
+    {listen, port} = listen!()
+
+    spawn(fn ->
+      sock = listen |> accept_handshake(info_hash) |> greet(info_hash, %{"ut_pex" => 1})
+      send_message(sock, %Unchoke{})
+      serve_piece(sock, ctx.data)
+      serve_piece(sock, ctx.data)
+      {:error, :closed} = :gen_tcp.recv(sock, 4, 5_000)
+      send(parent, :seed_done)
+    end)
+
+    Process.flag(:trap_exit, true)
+    {:ok, pid} = PeerWorker.start_link(worker_opts(ctx, info_hash, port))
+
+    assert %{"ut_pex" => 1} = eventually(fn -> :sys.get_state(pid).ext_map end, %{"ut_pex" => 1})
+    GenServer.stop(pid, :normal)
+    assert_receive {:EXIT, ^pid, :normal}, 5_000
+    assert_receive :seed_done, 5_000
+    assert {:ok, ctx.data} == Disk.read_piece(ctx.base, ctx.info, 0)
+  end
+
+  test "a legacy peer without the bit gets no ext handshake", ctx do
+    info_hash = :crypto.strong_rand_bytes(20)
+    parent = self()
+    {listen, port} = listen!()
+
+    spawn(fn ->
+      {:ok, sock} = :gen_tcp.accept(listen, 5_000)
+      {:ok, bytes} = :gen_tcp.recv(sock, 68, 5_000)
+      {:ok, %Handshake{info_hash: ^info_hash}} = Handshake.deserialize(bytes)
+      # Zeroed reserved bytes: a legacy client with no extensions.
+      legacy_hs =
+        <<19>> <> "BitTorrent protocol" <> <<0, 0, 0, 0, 0, 0, 0, 0>> <> info_hash <> @fake_id
+
+      :ok = :gen_tcp.send(sock, legacy_hs)
+      # No ext frame follows Unchoke: the next frame the seed reads is
+      # already a Request, which an unexpected Extended would break.
+      {:ok, %Interested{}, <<>>} = recv_frame(sock)
+      {:ok, %Unchoke{}, <<>>} = recv_frame(sock)
+      send_message(sock, %Bitfield{bits: <<0b10000000>>})
+      send_message(sock, %Unchoke{})
+      serve_piece(sock, ctx.data)
+      serve_piece(sock, ctx.data)
+      {:error, :closed} = :gen_tcp.recv(sock, 4, 5_000)
+      send(parent, :seed_done)
+    end)
+
+    Process.flag(:trap_exit, true)
+    {:ok, pid} = PeerWorker.start_link(worker_opts(ctx, info_hash, port))
+
+    # Nothing can ever fill the map: the legacy seed sends no ext frames.
+    assert %{ext_map: %{}} = :sys.get_state(pid)
+    GenServer.stop(pid, :normal)
+    assert_receive {:EXIT, ^pid, :normal}, 5_000
+    assert_receive :seed_done, 5_000
+    assert {:ok, ctx.data} == Disk.read_piece(ctx.base, ctx.info, 0)
+  end
+
+  test "unknown extension ids are ignored, the download survives", ctx do
+    info_hash = :crypto.strong_rand_bytes(20)
+    parent = self()
+    {listen, port} = listen!()
+
+    spawn(fn ->
+      sock = listen |> accept_handshake(info_hash) |> greet(info_hash)
+      send_message(sock, %Unchoke{})
+      send_message(sock, %PeerMessage.Extended{ext_id: 7, payload: "junk"})
+      # A repeat handshake merges additively and drops zeroed ids.
+      {:ok, payload} =
+        TorrentClient.Extension.encode_handshake(%{"ut_pex" => 0, "ut_metadata" => 3})
+
+      send_message(sock, %PeerMessage.Extended{ext_id: 0, payload: payload})
+      serve_piece(sock, ctx.data)
+      serve_piece(sock, ctx.data)
+      {:error, :closed} = :gen_tcp.recv(sock, 4, 5_000)
+      send(parent, :seed_done)
+    end)
+
+    Process.flag(:trap_exit, true)
+    {:ok, pid} = PeerWorker.start_link(worker_opts(ctx, info_hash, port))
+
+    assert %{"ut_metadata" => 3} =
+             eventually(fn -> :sys.get_state(pid).ext_map end, %{"ut_metadata" => 3})
 
     assert Process.alive?(pid)
     GenServer.stop(pid, :normal)
@@ -507,6 +616,7 @@ defmodule PeerWorkerTest do
       send_message(sock, %Bitfield{bits: <<0b00000000>>})
       {:ok, %Interested{}, <<>>} = recv_frame(sock)
       {:ok, %Unchoke{}, <<>>} = recv_frame(sock)
+      :ok = expect_ext_hs(sock)
       send_message(sock, %Unchoke{})
 
       case :gen_tcp.recv(sock, 4, 1_000) do
@@ -539,6 +649,7 @@ defmodule PeerWorkerTest do
         {:ok, peer_hs},
         :ok,
         :ok,
+        :ok,
         {:ok, <<0, 0, 0, 2>>},
         {:ok, <<5, 0b10000000>>},
         {:ok, <<0, 0, 0, 1>>},
@@ -566,6 +677,7 @@ defmodule PeerWorkerTest do
       ScriptSock.start([
         :ok,
         {:ok, peer_hs},
+        :ok,
         :ok,
         :ok,
         {:ok, <<0, 0, 0, 2>>},
@@ -841,6 +953,7 @@ defmodule PeerWorkerTest do
         send_message(sock, %Have{index: 0})
         {:ok, %Interested{}, <<>>} = recv_frame(sock)
         {:ok, %Unchoke{}, <<>>} = recv_frame(sock)
+        :ok = expect_ext_hs(sock)
         send_message(sock, %Unchoke{})
         {:ok, %Request{index: 0, begin: 0, length: 16_384}, <<>>} = recv_frame(sock)
         send_message(sock, %Piece{index: 0, begin: 0, block: data})
@@ -942,6 +1055,7 @@ defmodule PeerWorkerTest do
           {:ok, peer_hs},
           :ok,
           :ok,
+          :ok,
           {:ok, <<0, 0, 0, 2>>},
           {:ok, <<5, 0b10000000>>},
           {:ok, <<0, 0, 0, 1>>},
@@ -1000,6 +1114,7 @@ defmodule PeerWorkerTest do
         ScriptSock.start([
           :ok,
           {:ok, peer_hs},
+          :ok,
           :ok,
           :ok,
           {:ok, <<0, 0, 0, 2>>},
@@ -1069,6 +1184,7 @@ defmodule PeerWorkerTest do
           {:ok, peer_hs},
           :ok,
           :ok,
+          :ok,
           {:ok, <<0, 0, 0, 2>>},
           {:ok, <<5, 0b10000000>>},
           {:ok, <<0, 0, 0, 1>>},
@@ -1113,8 +1229,8 @@ defmodule PeerWorkerTest do
         )
       )
 
-    # Handshake, Interested, Unchoke go out before any request.
-    for _ <- 1..3, do: assert_receive({:sock_sent, _}, 1_000)
+    # Handshake, Interested, Unchoke, ext handshake go out before any request.
+    for _ <- 1..4, do: assert_receive({:sock_sent, _}, 1_000)
     # Full depth first: all five blocks requested up front.
     assert_requests([0, 16_384, 32_768, 49_152, 65_536])
     # After the timeout only two go out (5 halved to 2): the worker
@@ -1173,6 +1289,7 @@ defmodule PeerWorkerTest do
       ScriptSock.start([
         :ok,
         {:ok, peer_hs},
+        :ok,
         :ok,
         :ok,
         {:ok, <<0, 0, 0, 2>>},
@@ -1245,6 +1362,7 @@ defmodule PeerWorkerTest do
         {:ok, peer_hs},
         :ok,
         :ok,
+        :ok,
         {:ok, <<0, 0, 0, 2>>},
         {:ok, <<5, 0b10000000>>},
         {:ok, <<0, 0, 0, 1>>},
@@ -1308,7 +1426,8 @@ defmodule PeerWorkerTest do
         )
       )
 
-    for _ <- 1..3, do: assert_receive({:sock_sent, _}, 1_000)
+    # Our handshake, Interested, Unchoke, ext handshake precede requests.
+    for _ <- 1..4, do: assert_receive({:sock_sent, _}, 1_000)
     assert_requests(Enum.take(begins, 5))
     # Batched progress follows the receipt prefixes: reports land on
     # receipts 1 and 4, then 8, then 12 and 16 — early arrivals just
@@ -1482,6 +1601,7 @@ defmodule PeerWorkerTest do
       :ok = :gen_tcp.send(sock, Handshake.init(info_hash, @fake_id) |> Handshake.serialize())
       {:ok, %Interested{}, <<>>} = recv_frame(sock)
       {:ok, %Unchoke{}, <<>>} = recv_frame(sock)
+      :ok = expect_ext_hs(sock)
       send_message(sock, %Bitfield{bits: <<0b11000000>>})
       send_message(sock, %Unchoke{})
       {:ok, %Request{index: 0, begin: 0, length: 16_384}, <<>>} = recv_frame(sock)
@@ -1537,6 +1657,7 @@ defmodule PeerWorkerTest do
         [
           :ok,
           {:ok, peer_hs},
+          :ok,
           :ok,
           :ok,
           {:ok, <<0, 0, 0, 2>>},
@@ -1600,6 +1721,7 @@ defmodule PeerWorkerTest do
         [
           :ok,
           {:ok, peer_hs},
+          :ok,
           :ok,
           :ok,
           {:ok, <<0, 0, 0, 2>>},
@@ -1672,6 +1794,7 @@ defmodule PeerWorkerTest do
           {:ok, peer_hs},
           :ok,
           :ok,
+          :ok,
           {:ok, <<0, 0, 0, 2>>},
           {:ok, <<5, 0b10000000>>},
           {:ok, <<0, 0, 0, 1>>},
@@ -1737,6 +1860,7 @@ defmodule PeerWorkerTest do
           {:ok, peer_hs},
           :ok,
           :ok,
+          :ok,
           {:ok, <<0, 0, 0, 2>>},
           {:ok, <<5, 0b10000000>>},
           {:ok, <<0, 0, 0, 1>>},
@@ -1799,6 +1923,7 @@ defmodule PeerWorkerTest do
         [
           :ok,
           {:ok, peer_hs},
+          :ok,
           :ok,
           :ok,
           {:ok, <<0, 0, 0, 2>>},
@@ -1912,6 +2037,22 @@ defmodule PeerWorkerTest do
 
   defp wait_idle_buffered(pid, part, tries \\ 50)
 
+  # Polls :sys.get_state until fun returns expected (5s budget). The
+  # worker reads inbound ext frames off its serve loop, so the map
+  # fills asynchronously after the seed script finishes sending.
+  defp eventually(fun, expected, tries \\ 50)
+
+  defp eventually(_fun, expected, 0), do: flunk("never became #{inspect(expected)}")
+
+  defp eventually(fun, expected, tries) do
+    if fun.() == expected do
+      expected
+    else
+      Process.sleep(100)
+      eventually(fun, expected, tries - 1)
+    end
+  end
+
   defp wait_idle_buffered(_pid, _part, 0), do: flunk("idle poll never buffered the fragment")
 
   defp wait_idle_buffered(pid, part, tries) do
@@ -1951,6 +2092,7 @@ defmodule PeerWorkerTest do
         [
           :ok,
           {:ok, peer_hs},
+          :ok,
           :ok,
           :ok,
           {:ok, <<0, 0, 0, 2>>},
@@ -2031,6 +2173,7 @@ defmodule PeerWorkerTest do
           {:ok, peer_hs},
           :ok,
           :ok,
+          :ok,
           {:ok, <<0, 0, 0, 2>>},
           {:ok, <<5, 0b11000000>>},
           {:ok, <<0, 0, 0, 1>>},
@@ -2105,6 +2248,7 @@ defmodule PeerWorkerTest do
         [
           :ok,
           {:ok, peer_hs},
+          :ok,
           :ok,
           :ok,
           {:ok, <<0, 0, 0, 2>>},
@@ -2187,6 +2331,7 @@ defmodule PeerWorkerTest do
           {:ok, peer_hs},
           :ok,
           :ok,
+          :ok,
           {:ok, <<0, 0, 0, 2>>},
           {:ok, <<5, 0b10000000>>},
           {:ok, <<0, 0, 0, 1>>},
@@ -2245,6 +2390,7 @@ defmodule PeerWorkerTest do
     send_message(sock, %Bitfield{bits: bits})
     {:ok, %Interested{}, <<>>} = recv_frame(sock)
     {:ok, %Unchoke{}, <<>>} = recv_frame(sock)
+    :ok = expect_ext_hs(sock)
     sock
   end
 

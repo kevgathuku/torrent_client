@@ -148,6 +148,11 @@ defmodule TorrentSeeds do
 
         serve_all(sock, data)
 
+      # BEP-10 handshakes and other non-requests are not this seed's
+      # business; the worker's exact sends are pinned in peer_worker_test.
+      {:ok, _other, <<>>} ->
+        serve_all(sock, data)
+
       {:error, _} ->
         :ok
     end

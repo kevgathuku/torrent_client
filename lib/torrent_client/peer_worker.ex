@@ -36,6 +36,7 @@ defmodule TorrentClient.PeerWorker do
   alias PeerMessage.{
     Bitfield,
     Cancel,
+    Extended,
     Have,
     Interested,
     KeepAlive,
@@ -44,7 +45,7 @@ defmodule TorrentClient.PeerWorker do
     Unchoke
   }
 
-  alias TorrentClient.{MSE, PeerPipeline, Transport}
+  alias TorrentClient.{Extension, MSE, PeerPipeline, Transport}
 
   @block_size 16_384
   @handshake_size 68
@@ -171,6 +172,13 @@ defmodule TorrentClient.PeerWorker do
       last_send_at: nil,
       peer_state: PeerState.init(),
       bitfield_seen: false,
+      # The peer's BEP-10 extension map (name => their message id).
+      # Ours is empty until an extension lands; the bus itself is
+      # always on once the peer sets the handshake bit.
+      ext_map: %{},
+      our_extensions: %{},
+      # ffa.8/8kw: extract ext handling into a PeerExtensions router
+      # once a second ext-id behavior lands (today only id 0 exists).
       blocks: [],
       inflight: [],
       received: %{}
@@ -337,6 +345,7 @@ defmodule TorrentClient.PeerWorker do
   defp idle_dispatch(state, %Piece{}), do: consume_idle(state)
   defp idle_dispatch(state, %Request{}), do: consume_idle(state)
   defp idle_dispatch(state, %Cancel{}), do: consume_idle(state)
+  defp idle_dispatch(state, %Extended{} = message), do: consume_idle(track_ext(state, message))
 
   defp idle_dispatch(state, message) do
     case PeerState.handle(state.peer_state, message) do
@@ -537,13 +546,17 @@ defmodule TorrentClient.PeerWorker do
     end
   end
 
+  # BEP-10: our ext handshake follows the standard one to supporting
+  # peers, before any piece traffic. The peer's own handshake may
+  # arrive before or after ours; both orders merge the same way.
   defp arm_peer(state) do
     info_hash = state.info_hash
 
     with {:ok, bytes, state} <- recv_exact(state, @handshake_size, state.recv_timeout),
-         {:ok, %Handshake{info_hash: ^info_hash}} <- safe_deserialize(bytes),
+         {:ok, %Handshake{info_hash: ^info_hash} = peer_hs} <- safe_deserialize(bytes),
          {:ok, state} <- send_message(state, %Interested{}),
-         {:ok, state} <- send_message(state, %Unchoke{}) do
+         {:ok, state} <- send_message(state, %Unchoke{}),
+         {:ok, state} <- maybe_send_ext(state, peer_hs) do
       {:ok, state}
     else
       {:ok, %Handshake{}} -> {:error, :info_hash_mismatch}
@@ -555,6 +568,15 @@ defmodule TorrentClient.PeerWorker do
     Handshake.deserialize(bytes)
   rescue
     _ -> {:error, :bad_handshake}
+  end
+
+  defp maybe_send_ext(state, peer_hs) do
+    if Handshake.supports_extensions?(peer_hs) do
+      {:ok, payload} = Extension.encode_handshake(state.our_extensions)
+      send_message(state, %Extended{ext_id: 0, payload: payload})
+    else
+      {:ok, state}
+    end
   end
 
   # All worker-sent messages are statically valid (block splits cap
@@ -786,11 +808,30 @@ defmodule TorrentClient.PeerWorker do
   defp dispatch(state, %Request{}), do: serve(state)
   defp dispatch(state, %Cancel{}), do: serve(state)
   defp dispatch(state, %KeepAlive{}), do: serve(state)
+  # BEP-10 lives outside the posture machine: a handshake merges the
+  # peer's map, any other extension id is ignored, and neither disturbs
+  # the piece in flight. Unknown ids must not reach PeerState, which
+  # fails closed on structs outside BEP-3.
+  defp dispatch(state, %Extended{} = message), do: serve(track_ext(state, message))
   defp dispatch(state, message), do: handle_posture(track(state, message), message)
 
   defp track(state, %Bitfield{}), do: %{state | bitfield_seen: true}
   defp track(state, %Have{}), do: %{state | bitfield_seen: true}
   defp track(state, _message), do: state
+
+  defp track_ext(state, %Extended{ext_id: 0, payload: payload}) do
+    {:ok, peer_map} = Extension.decode_handshake(payload)
+    %{state | ext_map: merge_ext(state.ext_map, peer_map)}
+  end
+
+  defp track_ext(state, %Extended{}), do: state
+
+  # Later handshakes merge additively; a zero id disables the extension.
+  defp merge_ext(known, incoming) do
+    known
+    |> Map.merge(incoming)
+    |> Map.reject(fn {_name, id} -> id == 0 end)
+  end
 
   defp handle_posture(state, message) do
     case PeerState.handle(state.peer_state, message) do

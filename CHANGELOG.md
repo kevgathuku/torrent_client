@@ -7,6 +7,7 @@ in `.agents/skills/` and are not tracked here.)
 
 ### Added
 
+- BEP-10 extension-protocol bus: peers setting the reserved extension bit get our ext handshake (`m` map, empty until an extension lands) right after the BEP-3 greeting, and their handshake merges additively (zero ids disable) into per-connection state for ffa.8/8kw to route on; unknown extension ids are ignored, never fatal. Pure `Extension` handshake codec plus `%Extended{}` wire framing; handshake round-trips against Transmission-shaped bytes in loopback tests.
 - Persistent peer connections: one worker holds one peer connection across many pieces (idle between assignments with keepalive/Have polling), so torrents cost handshakes per peer instead of per piece. The pure `PieceScheduler` prefers started pieces with known-remaining blocks, then rarest-first (connected holders break rarity ties without overruling rarity), then endgame duplication; progress reports batch (first block, every fourth, or after 1s of silence) instead of per-block chatter, and the default peer cap rises from 4 to 50.
 
 - OTP Application with Registry plus session supervisor; per-identity addressing ends the named-singleton trap.

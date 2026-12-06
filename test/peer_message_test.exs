@@ -6,6 +6,7 @@ defmodule PeerMessageTest do
     Bitfield,
     Cancel,
     Choke,
+    Extended,
     Have,
     Interested,
     KeepAlive,
@@ -41,6 +42,29 @@ defmodule PeerMessageTest do
               msg <-
                 member_of([%KeepAlive{}, %Choke{}, %Unchoke{}, %Interested{}, %NotInterested{}])
             ) do
+        assert {:ok, bin} = PeerMessage.encode(msg)
+        assert PeerMessage.decode(bin) == {:ok, msg, <<>>}
+      end
+    end
+  end
+
+  describe "extended messages (BEP-10)" do
+    test "extended encodes id 20 plus the extension id" do
+      assert PeerMessage.encode(%Extended{ext_id: 0, payload: <<"d1:mdee">>}) ==
+               {:ok, <<0, 0, 0, 9, 20, 0, "d1:mdee">>}
+    end
+
+    test "extended decodes, carrying unknown extension ids untouched" do
+      assert PeerMessage.decode(<<0, 0, 0, 4, 20, 9, "ab">>) ==
+               {:ok, %Extended{ext_id: 9, payload: "ab"}, <<>>}
+    end
+
+    property "extended messages round-trip" do
+      check all(
+              ext_id <- integer(0..255),
+              payload <- binary(max_length: 64)
+            ) do
+        msg = %Extended{ext_id: ext_id, payload: payload}
         assert {:ok, bin} = PeerMessage.encode(msg)
         assert PeerMessage.decode(bin) == {:ok, msg, <<>>}
       end

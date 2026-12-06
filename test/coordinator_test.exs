@@ -36,7 +36,7 @@ defmodule CoordinatorTest do
 
   alias TorrentClient.{Disk, TorrentSupervisor}
 
-  alias PeerMessage.{Bitfield, Cancel, Have, Interested, Piece, Request, Unchoke}
+  alias PeerMessage.{Bitfield, Cancel, Extended, Have, Interested, Piece, Request, Unchoke}
 
   @peer_id String.duplicate("C", 20)
   @seed_id String.duplicate("S", 20)
@@ -115,6 +115,10 @@ defmodule CoordinatorTest do
         serve_all(sock, data)
 
       {:ok, %Cancel{}, <<>>} ->
+        serve_all(sock, data)
+
+      # The worker's BEP-10 handshake; pinned in peer_worker_test.
+      {:ok, %Extended{}, <<>>} ->
         serve_all(sock, data)
 
       {:error, _} ->
@@ -795,7 +799,7 @@ defmodule CoordinatorTest do
   defp handle_endgame_conn(sock, ctx, holds, parent) do
     seed_greet(sock, ctx.info_hash, full_bits(2))
     # The first request decides the policy; it still needs answering.
-    {:ok, %Request{index: index} = first, <<>>} = recv_frame(sock)
+    {:ok, %Request{index: index} = first} = recv_request(sock)
 
     if index == 1 do
       serve_request(sock, ctx.data, first)
@@ -827,6 +831,7 @@ defmodule CoordinatorTest do
     case recv_frame(sock) do
       {:ok, %Cancel{index: 0} = cancel, <<>>} -> send(parent, {:cancelled, cancel})
       {:ok, %Request{}, <<>>} -> await_cancel(sock, parent)
+      {:ok, %Extended{}, <<>>} -> await_cancel(sock, parent)
       {:error, _} -> send(parent, :seed_closed)
     end
   end
@@ -933,9 +938,19 @@ defmodule CoordinatorTest do
     end
   end
 
-  defp serve_first_block(sock) do
+  # First request, skipping the worker's BEP-10 handshake and other
+  # non-requests; exact request assertions stay in peer_worker_test.
+  defp recv_request(sock) do
     case recv_frame(sock) do
-      {:ok, %Request{index: index, begin: begin, length: length}, <<>>} ->
+      {:ok, %Request{} = request, <<>>} -> {:ok, request}
+      {:ok, %Extended{}, <<>>} -> recv_request(sock)
+      {:error, _} = err -> err
+    end
+  end
+
+  defp serve_first_block(sock) do
+    case recv_request(sock) do
+      {:ok, %Request{index: index, begin: begin, length: length}} ->
         send_message(sock, %Piece{index: index, begin: begin, block: :binary.copy(<<0>>, length)})
 
       {:error, _} ->
