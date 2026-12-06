@@ -7,8 +7,8 @@ defmodule TorrentClient.DhtLookupTest do
   # would starve co-running async tests' timeouts.
   use ExUnit.Case, async: false
 
-  alias TorrentClient.{Dht, DhtLookup}
   alias DhtNet
+  alias TorrentClient.{Dht, DhtLookup}
 
   @moduletag :capture_log
 

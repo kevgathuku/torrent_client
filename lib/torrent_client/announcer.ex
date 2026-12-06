@@ -41,10 +41,10 @@ defmodule TorrentClient.Announcer do
            ),
          {:ok, %{peers: raw_peers, interval: interval}} <-
            UdpTracker.decode_announce(announce_resp, axid, ip_version(family)),
-         {:ok, peers} <- Peer.parse_compact(raw_peers, ip_version(family)),
-         usable = Peer.filter_usable(peers) do
+         {:ok, peers} <- Peer.parse_compact(raw_peers, ip_version(family)) do
       # Log what the coordinator can actually dial: trackers pad
       # replies with unspecified/zero-port sentinels.
+      usable = Peer.filter_usable(peers)
       Logger.debug("parsed peers: #{inspect(usable)}")
       {:ok, %{peers: usable, interval: interval}}
     end

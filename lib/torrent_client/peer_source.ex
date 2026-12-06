@@ -99,21 +99,24 @@ defmodule TorrentClient.PeerSource do
   # serve) read as unable.
   defp tally(peers, index, webseed) do
     {count, reported, unknown} =
-      Enum.reduce(peers, {0, nil, nil}, fn peer, {count, first_reported, first_unknown} ->
-        if can_serve?(peer, index, webseed) do
-          case peer.held do
-            nil when is_nil(first_unknown) -> {count + 1, first_reported, peer.peer}
-            nil -> {count + 1, first_reported, first_unknown}
-            _ when is_nil(first_reported) -> {count + 1, peer.peer, first_unknown}
-            _ -> {count + 1, first_reported, first_unknown}
-          end
-        else
-          {count, first_reported, first_unknown}
-        end
-      end)
+      Enum.reduce(peers, {0, nil, nil}, &tally_peer(&1, &2, index, webseed))
 
     {count, if(is_nil(reported), do: unknown, else: reported)}
   end
+
+  defp tally_peer(peer, {count, reported, unknown}, index, webseed) do
+    if can_serve?(peer, index, webseed) do
+      case peer.held do
+        nil -> {count + 1, reported, keep_first(unknown, peer.peer)}
+        _ -> {count + 1, keep_first(reported, peer.peer), unknown}
+      end
+    else
+      {count, reported, unknown}
+    end
+  end
+
+  defp keep_first(current, _candidate) when not is_nil(current), do: current
+  defp keep_first(_current, candidate), do: candidate
 
   defp can_serve?(%{held: nil} = peer, index, webseed) do
     not MapSet.member?(peer.missing, index) and
