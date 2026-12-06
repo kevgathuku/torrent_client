@@ -1020,35 +1020,33 @@ defmodule CoordinatorTest do
     end
   end
 
-  test "pre-ack worker death requeues instead of stranding the piece", ctx do
-    # The race, staged deterministically: reuse sends :assign_piece to an
-    # idle worker that dies before acknowledging. The piece must return
-    # to needed and retry — not sit reserved in-flight with nobody
-    # serving it. A refused port keeps every dial failing fast, so the
-    # retry loop reaches exhaustion instead of hanging forever.
-    {:ok, closed} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
-    {:ok, port} = :inet.port(closed)
-    :gen_tcp.close(closed)
+  test "pre-ack worker death retries instead of recording missing", ctx do
+    # A pre-ack death loses nothing but the assignment: no worker ever
+    # served the piece, so the release must not record it missing for
+    # the peer. The listener never accepts, so the TCP connect succeeds
+    # into the backlog while the handshake recv hangs: no worker can
+    # fail before the test suspends, whatever the scheduling. A refused
+    # port would race the suspend against five fast dial cycles instead.
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+    {:ok, port} = :inet.port(listen)
 
     peers = [%Peer{ip_tuple: {127, 0, 0, 1}, port: port}]
     [peer] = peers
+    :ok = Disk.write_piece(ctx.base, ctx.info, 0, Enum.at(ctx.data, 0))
 
-    # A generous setup budget makes suspension deterministic: even a
-    # badly delayed test suspends before the retry loop can spend it.
-    # The replace_state below then installs the real budget of 5.
     start_sup_unlinked(
       coord_opts(ctx,
         peers: peers,
         verified: [0],
-        max_peer_failures: 50,
+        max_peer_failures: 5,
         watchdog_timeout: 60_000
       )
     )
 
     pid = coord_pid(ctx.info_hash)
 
-    # Freeze the retry loop, drop the init worker's assignment, and
-    # install a provisional (unacknowledged) reuse the test then kills.
+    # Freeze before any dial can fail: the only attempt hangs in its
+    # handshake recv. Deterministic regardless of test-process delays.
     :sys.suspend(pid)
 
     # A plain :normal exit signal is ignored by non-trapping processes,
@@ -1072,19 +1070,126 @@ defmodule CoordinatorTest do
         assigned_at: state.clock.monotonic_ms()
       }
 
-      %{state | workers: %{victim => entry}, failures: %{}, max_peer_failures: 5}
+      %{state | workers: %{victim => entry}, failures: %{}}
     end)
 
     :sys.resume(pid)
     send(victim, :go)
 
-    # Retries fail fast, the peer is skipped, and the swarm exhausts —
-    # proof the piece was released back to needed instead of stranded.
-    # The skip must precede exhaustion: the incorrect resolve_down path
-    # would exhaust immediately with no retry and no skip.
+    # Unblock retries by closing the listener, so dials refuse fast.
+    # Retries fail, the peer is skipped, and the swarm exhausts. The
+    # skip must precede exhaustion: the incorrect resolve_down path
+    # would record the piece missing and exhaust immediately with no
+    # retry and no skip.
+    :gen_tcp.close(listen)
+
     assert_receive {:peer_skipped, _peer}, 15_000
     assert_receive {:swarm_exhausted, info_hash, _progress}, 15_000
     assert info_hash == ctx.info_hash
+  end
+
+  test "pre-ack worker death clears the plan before reassignment", ctx do
+    # Companions the missing test: even when reassignment is forced
+    # elsewhere, the release must clear the plan's in-flight mark —
+    # otherwise endgame could duplicate a stuck piece and the retry
+    # would mask the stranding. Same hang-gated staging; three pieces
+    # so the coordinator stays alive while piece 2 serves.
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true])
+    {:ok, port} = :inet.port(listen)
+
+    peers = [%Peer{ip_tuple: {127, 0, 0, 1}, port: port}]
+    [peer] = peers
+    peer_key = {{127, 0, 0, 1}, port}
+
+    data = for _ <- 1..3, do: :crypto.strong_rand_bytes(@piece_length)
+    hashes = Enum.map(data, &:crypto.hash(:sha, &1))
+
+    info = %{
+      :"piece length" => @piece_length,
+      name: "preack.bin",
+      length: 3 * @piece_length
+    }
+
+    :ok = Disk.init_layout(ctx.base, info)
+    :ok = Disk.write_piece(ctx.base, ctx.info, 0, Enum.at(ctx.data, 0))
+
+    start_sup_unlinked(
+      coord_opts(ctx,
+        info: info,
+        piece_hashes: hashes,
+        peers: peers,
+        verified: [0],
+        max_peer_failures: 5,
+        watchdog_timeout: 60_000
+      )
+    )
+
+    pid = coord_pid(ctx.info_hash)
+    :sys.suspend(pid)
+
+    victim =
+      spawn(fn ->
+        receive do
+          :go -> :ok
+        end
+      end)
+
+    :sys.replace_state(pid, fn state ->
+      ref = Process.monitor(victim)
+
+      entry = %{
+        peer: peer,
+        index: 1,
+        ref: ref,
+        accepted: false,
+        assigned_at: state.clock.monotonic_ms()
+      }
+
+      # Faithful staging: a genuine pre-ack reuse marks the plan
+      # in-flight at assign time (PieceScheduler.select returns the
+      # updated plan); the fabricated entry must too, or the release
+      # is a no-op and the test proves nothing. Piece 1 is also
+      # recorded missing so the reassignment is forced onto piece 2:
+      # observing piece 1 out of in-flight then proves the release
+      # preceded any reassignment.
+      download = %{state.download | inflight: MapSet.put(state.download.inflight, 1)}
+
+      %{
+        state
+        | workers: %{victim => entry},
+          failures: %{},
+          download: download,
+          missing: %{peer_key => MapSet.new([1])}
+      }
+    end)
+
+    :sys.resume(pid)
+    send(victim, :go)
+
+    assert_released(pid, 1)
+
+    # Unblock retries and let the download run down the same path:
+    # the missing mark lifts, dials refuse, the peer skips, exhaust.
+    :sys.replace_state(pid, fn state -> %{state | missing: %{}} end)
+    :gen_tcp.close(listen)
+
+    assert_receive {:peer_skipped, _peer}, 15_000
+    assert_receive {:swarm_exhausted, info_hash, _progress}, 15_000
+    assert info_hash == ctx.info_hash
+  end
+
+  # Polls until `index` leaves the download plan's in-flight set. The
+  # DOWN, release, and reassignment land in one handler turn, so the
+  # test can only observe between messages — but the missing mark
+  # forces reassignment onto another piece, making a stuck index here
+  # proof the release never happened.
+  defp assert_released(pid, index, tries \\ 50) do
+    if MapSet.member?(:sys.get_state(pid).download.inflight, index) and tries > 0 do
+      Process.sleep(100)
+      assert_released(pid, index, tries - 1)
+    else
+      refute MapSet.member?(:sys.get_state(pid).download.inflight, index)
+    end
   end
 
   test "peer lacking a piece is recorded missing and the piece reroutes", ctx do

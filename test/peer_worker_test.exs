@@ -1703,6 +1703,135 @@ defmodule PeerWorkerTest do
     Process.flag(:trap_exit, false)
   end
 
+  test "a configured progress gap reports slow blocks promptly", ctx do
+    # The coordinator derives the gap from its watchdog budget (half
+    # the stall timeout), so sub-second budgets still see slow
+    # trickles: blocks 300 ms apart with a 250 ms gap report each
+    # receipt, where count-only batching would report just the first.
+    info = %{:"piece length" => 32_768, name: "gap.bin", length: 32_768}
+    :ok = TorrentClient.Disk.init_layout(ctx.base, info)
+    data = :crypto.strong_rand_bytes(2 * 16_384)
+    hash = :crypto.hash(:sha, data)
+    info_hash = :crypto.strong_rand_bytes(20)
+    parent = self()
+    peer_hs = Handshake.init(info_hash, @fake_id) |> Handshake.serialize()
+
+    {:ok, f0} =
+      PeerMessage.encode(%Piece{index: 0, begin: 0, block: binary_part(data, 0, 16_384)})
+
+    <<fl0::32-big, fpay0::binary>> = f0
+
+    {:ok, f1} =
+      PeerMessage.encode(%Piece{
+        index: 0,
+        begin: 16_384,
+        block: binary_part(data, 16_384, 16_384)
+      })
+
+    <<fl1::32-big, fpay1::binary>> = f1
+
+    {:ok, script} =
+      ScriptSock.start(
+        [
+          :ok,
+          {:ok, peer_hs},
+          :ok,
+          :ok,
+          {:ok, <<0, 0, 0, 2>>},
+          {:ok, <<5, 0b10000000>>},
+          {:ok, <<0, 0, 0, 1>>},
+          {:ok, <<1>>},
+          :ok,
+          :ok,
+          fn ->
+            Process.sleep(300)
+            {:ok, <<fl0::32-big>>}
+          end,
+          {:ok, fpay0},
+          fn ->
+            Process.sleep(300)
+            {:ok, <<fl1::32-big>>}
+          end,
+          {:ok, fpay1}
+        ],
+        parent
+      )
+
+    expect(TorrentClient.NetworkMock, :connect, fn _peer -> {:ok, script} end)
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid} =
+      PeerWorker.start_link(
+        worker_opts(ctx, info_hash, 1,
+          network: TorrentClient.NetworkMock,
+          sock: ScriptSock,
+          report_to: parent,
+          info: info,
+          piece_hash: hash,
+          progress_gap_ms: 250,
+          recv_timeout: 10_000
+        )
+      )
+
+    assert_receive {:block_progress, 0}, 5_000
+    assert_receive {:block_progress, 0}, 5_000
+    assert_receive {:piece_complete, ^pid, 0}, 5_000
+    Process.flag(:trap_exit, false)
+  end
+
+  test "a complete oversize bitfield stops the worker", ctx do
+    # The length guard runs before the completeness branch: a complete
+    # 30 000-byte bitfield for a one-piece torrent must drop the
+    # connection, not reach the decoder and be retained.
+    info = %{:"piece length" => 16_384, name: "bigbf.bin", length: 16_384}
+    :ok = TorrentClient.Disk.init_layout(ctx.base, info)
+    data = :crypto.strong_rand_bytes(16_384)
+    hash = :crypto.hash(:sha, data)
+    info_hash = :crypto.strong_rand_bytes(20)
+    parent = self()
+    peer_hs = Handshake.init(info_hash, @fake_id) |> Handshake.serialize()
+
+    {:ok, b0} = PeerMessage.encode(%Piece{index: 0, begin: 0, block: data})
+    <<l0::32-big, pay0::binary>> = b0
+
+    {:ok, script} =
+      ScriptSock.start(
+        [
+          :ok,
+          {:ok, peer_hs},
+          :ok,
+          :ok,
+          {:ok, <<0, 0, 0, 2>>},
+          {:ok, <<5, 0b10000000>>},
+          {:ok, <<0, 0, 0, 1>>},
+          {:ok, <<1>>},
+          :ok,
+          {:ok, <<l0::32-big>>},
+          {:ok, pay0},
+          {:ok, <<30_000::32-big, 5>> <> :binary.copy(<<0>>, 29_999)}
+        ],
+        parent
+      )
+
+    expect(TorrentClient.NetworkMock, :connect, fn _peer -> {:ok, script} end)
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid} =
+      PeerWorker.start_link(
+        worker_opts(ctx, info_hash, 1,
+          network: TorrentClient.NetworkMock,
+          sock: ScriptSock,
+          report_to: parent,
+          info: info,
+          piece_hash: hash
+        )
+      )
+
+    assert_receive {:piece_complete, ^pid, 0}, 5_000
+    assert_receive {:EXIT, ^pid, :oversize_frame}, 5_000
+    Process.flag(:trap_exit, false)
+  end
+
   defp count_requests(sock, parent, n) do
     case recv_frame(sock) do
       {:ok, %Request{}, <<>>} ->
@@ -1781,9 +1910,11 @@ defmodule PeerWorkerTest do
     Process.flag(:trap_exit, false)
   end
 
+  defp wait_idle_buffered(pid, part, tries \\ 50)
+
   defp wait_idle_buffered(_pid, _part, 0), do: flunk("idle poll never buffered the fragment")
 
-  defp wait_idle_buffered(pid, part, tries \\ 50) do
+  defp wait_idle_buffered(pid, part, tries) do
     if :sys.get_state(pid).idle_buf == part do
       :ok
     else

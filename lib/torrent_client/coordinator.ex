@@ -56,6 +56,7 @@ defmodule TorrentClient.Coordinator do
   @default_watchdog_timeout 60_000
   @default_max_stalls 3
   @default_max_peer_failures 3
+  @progress_gap_default_ms 1_000
 
   @doc """
   Start the coordinator. Required: `:info` (torrent info map),
@@ -348,7 +349,7 @@ defmodule TorrentClient.Coordinator do
 
   # The abnormal DOWN that follows carries the retry decision, but the
   # missing blocks published here feed strict priority: the closest to
-  # done restarts first instead of stranding partial progress.
+  # done retries first rather than starving behind rarer pieces.
   def handle_info({:piece_timeout, index, missing}, state) do
     Logger.debug("Piece #{index} timed out on its worker")
     {:noreply, %{state | partial: Map.put(state.partial, index, missing)}}
@@ -650,6 +651,7 @@ defmodule TorrentClient.Coordinator do
       clock: state.clock,
       recv_timeout: state.recv_timeout,
       piece_timeout: state.piece_timeout,
+      progress_gap_ms: progress_gap_ms(state),
       idle_timeout: state.idle_timeout,
       max_inflight: state.max_inflight,
       encryption: state.encryption,
@@ -745,6 +747,13 @@ defmodule TorrentClient.Coordinator do
     end
 
     kept
+  end
+
+  # Progress reports stay fresher than half the stall budget: slow
+  # trickles report on a time bound, so the watchdog never mistakes a
+  # slow peer for a stalled one even with sub-second budgets.
+  defp progress_gap_ms(state) do
+    min(@progress_gap_default_ms, div(state.watchdog_timeout, 2))
   end
 
   defp release_unacked(state, index) do

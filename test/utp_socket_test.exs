@@ -52,19 +52,20 @@ defmodule UtpSocketTest do
   end
 
   test "zero-count recv polls without waiting or consuming" do
-    # The peer worker's idle poll relies on this: empty returns timeout
-    # at once, buffered bytes flush without consuming the stream, and a
-    # closed socket reports closed instead of hanging.
+    # The peer worker's idle poll relies on this: an open but drained
+    # socket returns an empty binary at once, buffered bytes flush
+    # without consuming the stream, and a closed socket reports closed
+    # instead of hanging.
     parent = self()
     {peer, port} = UtpPeer.start(parent)
     {:ok, pid} = UtpSocket.connect({127, 0, 0, 1}, port, [])
     assert_receive {:peer_syn, _conn, 1}, 2_000
 
-    assert {:error, :timeout} = UtpSocket.recv(pid, 0, 0)
+    assert {:ok, <<>>} = UtpSocket.recv(pid, 0, 0)
 
     send(peer, {:send_bytes, "hello"})
     assert {:ok, "hello"} = poll_zero(pid)
-    assert {:error, :timeout} = UtpSocket.recv(pid, 0, 0)
+    assert {:ok, <<>>} = UtpSocket.recv(pid, 0, 0)
 
     send(peer, {:send_fin})
     assert_eventually(fn -> UtpSocket.recv(pid, 0, 0) == {:error, :closed} end)
@@ -76,7 +77,7 @@ defmodule UtpSocketTest do
     deadline = deadline || System.monotonic_time(:millisecond) + 3_000
 
     case UtpSocket.recv(pid, 0, 0) do
-      {:error, :timeout} ->
+      {:ok, <<>>} ->
         if System.monotonic_time(:millisecond) < deadline do
           Process.sleep(20)
           poll_zero(pid, deadline)
