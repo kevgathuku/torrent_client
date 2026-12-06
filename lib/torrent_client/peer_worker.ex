@@ -50,7 +50,7 @@ defmodule TorrentClient.PeerWorker do
     Unchoke
   }
 
-  alias TorrentClient.{Extension, FastSet, Metadata, MSE, PeerPipeline, Transport}
+  alias TorrentClient.{Extension, FastSet, Metadata, MSE, PeerTransfer, Transport}
 
   @block_size 16_384
   @handshake_size 68
@@ -78,7 +78,6 @@ defmodule TorrentClient.PeerWorker do
   @piece_msg_overhead 9
   @piece_timeout 30_000
   @first_byte_timeout 5_000
-  @max_consecutive_timeouts 3
   # BEP-3 § keepalive pace: an idle connection still idle-closes rather
   # than leaking when the swarm moves on.
   @idle_timeout 120_000
@@ -159,7 +158,6 @@ defmodule TorrentClient.PeerWorker do
       peer_id: Keyword.fetch!(opts, :peer_id),
       info: Keyword.fetch!(opts, :info),
       piece_index: Keyword.fetch!(opts, :piece_index),
-      piece_hash: Keyword.fetch!(opts, :piece_hash),
       base_dir: Keyword.fetch!(opts, :base_dir),
       transport: transport,
       network: Keyword.get(opts, :network, default_network),
@@ -168,26 +166,24 @@ defmodule TorrentClient.PeerWorker do
       clock: Keyword.get(opts, :clock, TorrentClient.Clock),
       encryption: Keyword.get(opts, :encryption, :plaintext),
       crypto: nil,
+      # Handshake/MSE reads use the configured ceiling directly; piece
+      # reads use the adaptive budget PeerTransfer returns.
       recv_timeout: Keyword.get(opts, :recv_timeout, @recv_timeout),
-      max_inflight: Keyword.get(opts, :max_inflight, @max_inflight),
-      piece_timeout: Keyword.get(opts, :piece_timeout, @piece_timeout),
-      first_byte_timeout: Keyword.get(opts, :first_byte_timeout, @first_byte_timeout),
-      pipeline: PeerPipeline.init(Keyword.get(opts, :max_inflight, @max_inflight)),
-      progress_since: 0,
-      last_progress_at: 0,
-      progress_gap: Keyword.get(opts, :progress_gap_ms, @progress_gap_ms),
-      finished: [],
+      transfer:
+        PeerTransfer.init(
+          max_inflight: Keyword.get(opts, :max_inflight, @max_inflight),
+          recv_timeout: Keyword.get(opts, :recv_timeout, @recv_timeout),
+          piece_timeout: Keyword.get(opts, :piece_timeout, @piece_timeout),
+          first_byte_timeout: Keyword.get(opts, :first_byte_timeout, @first_byte_timeout),
+          progress_gap_ms: Keyword.get(opts, :progress_gap_ms, @progress_gap_ms)
+        ),
       report_to: Keyword.get(opts, :report_to, nil),
       report_ref: monitor_report(Keyword.get(opts, :report_to, nil)),
       idle_timeout: Keyword.get(opts, :idle_timeout, @idle_timeout),
       idle_since: nil,
       idle_buf: <<>>,
       idle_gen: 0,
-      stale: MapSet.new(),
       socket: nil,
-      deadline_at: nil,
-      served_at: nil,
-      last_send_at: nil,
       peer_state: PeerState.init(),
       bitfield_seen: false,
       # The peer's BEP-10 extension map (name => their message id).
@@ -202,18 +198,20 @@ defmodule TorrentClient.PeerWorker do
       # messages below. The allowed set is the peer's offer to serve
       # these pieces even while choking us (fast-start).
       fast: false,
-      allowed: MapSet.new(),
-      # Extension routing lives in serve_ext/idle_ext; extract a
-      # PeerExtensions router once a third ext-id behavior lands.
-      blocks: [],
-      inflight: [],
-      received: %{}
+      allowed: MapSet.new()
     }
 
     if state.encryption in [:plaintext, :prefer_mse, :require_mse] do
       case Torrent.piece_span(state.info, state.piece_index) do
         {:ok, {_offset, size}} ->
-          {:ok, %{state | blocks: split_blocks(size)}, {:continue, :connect}}
+          {transfer, _actions} =
+            PeerTransfer.handle(
+              state.transfer,
+              {:assign, state.piece_index, Keyword.fetch!(opts, :piece_hash), size},
+              view(state, state.piece_index)
+            )
+
+          {:ok, %{state | transfer: transfer}, {:continue, :connect}}
 
         {:error, _} ->
           {:stop, :invalid_piece}
@@ -234,21 +232,13 @@ defmodule TorrentClient.PeerWorker do
 
     case Torrent.piece_span(state.info, index) do
       {:ok, {_offset, size}} ->
-        now = state.clock.monotonic_ms()
+        {transfer, actions} =
+          PeerTransfer.handle(state.transfer, {:assign, index, hash, size}, view(state, index))
 
-        serve(%{
+        run(actions, %{
           state
           | piece_index: index,
-            piece_hash: hash,
-            blocks: split_blocks(size),
-            inflight: [],
-            received: %{},
-            progress_since: 0,
-            last_progress_at: now,
-            pipeline: %{state.pipeline | received_count: 0},
-            served_at: now,
-            deadline_at: now + state.piece_timeout,
-            last_send_at: now,
+            transfer: transfer,
             idle_since: nil,
             idle_gen: state.idle_gen + 1
         })
@@ -389,18 +379,8 @@ defmodule TorrentClient.PeerWorker do
   @impl true
   def handle_continue(:connect, state) do
     case connect_and_greet(state) do
-      {:ok, state} ->
-        now = state.clock.monotonic_ms()
-
-        serve(%{
-          state
-          | deadline_at: now + state.piece_timeout,
-            served_at: now,
-            last_send_at: now
-        })
-
-      {:error, reason} ->
-        {:stop, reason, state}
+      {:ok, state} -> step(state, {:serving})
+      {:error, reason} -> {:stop, reason, state}
     end
   end
 
@@ -456,12 +436,6 @@ defmodule TorrentClient.PeerWorker do
   end
 
   def terminate(_reason, _state), do: :ok
-
-  defp split_blocks(size) do
-    for begin <- Range.new(0, size - 1, @block_size) do
-      {begin, min(@block_size, size - begin)}
-    end
-  end
 
   defp greet(state, :plaintext), do: greet_plaintext(state)
   defp greet(state, :prefer_mse), do: greet_mse(state)
@@ -645,227 +619,119 @@ defmodule TorrentClient.PeerWorker do
     end
   end
 
-  # Loop: finish when every block is in, give up at the deadline, stop
-  # normally when a seen bitfield proves the peer lacks our piece, else
-  # fill the pipeline and wait for answers. The cancel drain runs first
-  # so an endgame loser stops even while blocks are still arriving: the
-  # non-{:cont, _} passthrough keeps every callback return valid. The
-  # owner DOWN drains here too, so a worker whose coordinator died
-  # mid-piece stops at the next loop turn instead of serving the void.
-  defp serve(state) do
-    with {:cont, state} <- drain_cancel(state) do
-      cond do
-        complete?(state) -> verify_and_write(state)
-        first_byte_due?(state) -> give_up(state)
-        deadline_exceeded?(state) -> give_up(state)
-        known_missing?(state) -> miss_and_idle(state)
-        true -> fill_pipeline(state)
-      end
-    end
-  end
+  # The transfer algebra lives in PeerTransfer; this loop only performs
+  # the actions it returns and feeds the next event back in. The cancel
+  # drain runs first so an endgame loser stops even while blocks are
+  # still arriving. The owner DOWN drains here too, so a worker whose
+  # coordinator died mid-piece stops at the next loop turn instead of
+  # serving the void.
+  defp serve(state), do: step(state, {:tick})
 
-  # Non-blocking poll: the worker lives inside one handle_continue, so
-  # GenServer casts would only run after the piece finishes. Raw sends
-  # are picked up here, once per loop iteration (keepalives keep a
-  # stalled peer iterating).
-  defp drain_cancel(state) do
-    ref = state.report_ref
-
+  defp step(state, event) do
     receive do
-      {:cancel_piece, index} -> cancel_inflight(state, index)
-      {:DOWN, ^ref, :process, _pid, _reason} when not is_nil(ref) -> {:stop, :normal, state}
+      {:cancel_piece, index} ->
+        maybe_cancel(state, event, index)
+
+      {:DOWN, ref, :process, _pid, _reason} when ref == state.report_ref ->
+        {:stop, :normal, state}
     after
-      0 -> {:cont, state}
+      0 -> run_event(state, event)
     end
   end
 
-  defp cancel_inflight(%{piece_index: piece} = state, piece) do
-    # The crypto stream advances per send, so the state threads through.
-    Enum.reduce_while(state.inflight, {:ok, state}, fn {begin, length}, {:ok, state} ->
-      case send_message(state, %Cancel{
-             index: state.piece_index,
-             begin: begin,
-             length: length
-           }) do
-        {:ok, state} -> {:cont, {:ok, state}}
-        {:error, reason} -> {:halt, {:error, reason}}
-      end
-    end)
-    |> case do
-      {:ok, state} -> {:stop, :normal, state}
+  # A stale cancel is an endgame echo: drop it and keep serving. A
+  # matching one cancels every outstanding request and stops normally.
+  defp maybe_cancel(state, event, index) do
+    {transfer, actions} = PeerTransfer.handle(state.transfer, {:cancel, index}, view(state))
+    state = %{state | transfer: transfer}
+
+    case actions do
+      [] -> run_event(state, event)
+      actions -> run(actions, state)
+    end
+  end
+
+  defp run_event(state, event) do
+    {transfer, actions} = PeerTransfer.handle(state.transfer, event, view(state))
+    run(actions, %{state | transfer: transfer})
+  end
+
+  defp run([{:request, begin, length} | rest], state) do
+    request = %Request{index: state.piece_index, begin: begin, length: length}
+
+    case send_message(state, request) do
+      {:ok, state} -> run(rest, state)
       {:error, reason} -> {:stop, reason, state}
     end
   end
 
-  defp cancel_inflight(state, _stale_index), do: {:cont, state}
+  defp run([{:cancel, begin, length} | rest], state) do
+    cancel = %Cancel{index: state.piece_index, begin: begin, length: length}
 
-  defp deadline_exceeded?(state) do
-    state.clock.monotonic_ms() >= state.deadline_at
+    case send_message(state, cancel) do
+      {:ok, state} -> run(rest, state)
+      {:error, reason} -> {:stop, reason, state}
+    end
   end
 
-  defp known_missing?(state) do
-    state.bitfield_seen and state.inflight == [] and next_block(state) != nil and
-      state.piece_index not in PeerState.available_indices(state.peer_state)
+  defp run([{:report, message} | rest], state) do
+    report(state, message)
+    run(rest, state)
   end
 
-  # A seen bitfield proving the peer lacks this piece is a routing fact,
-  # not a connection failure: publish the miss and idle on the open
-  # socket for the next assignment instead of burning a handshake.
-  defp miss_and_idle(state) do
-    report(state, {:piece_missing, self(), state.piece_index})
-    become_idle(state)
+  defp run([{:verify, data} | _rest], state), do: verify_and_write(state, data)
+
+  defp run([{:recv, budget} | _rest], state) do
+    case recv_message(state, budget) do
+      {:ok, message, state} -> dispatch(state, message)
+      {:error, :mid_frame_timeout} -> run_event(state, {:give_up})
+      {:error, :peer_timeout} -> run_event(state, {:timeout})
+      {:error, reason} -> {:stop, reason, state}
+    end
   end
 
-  # The connection outlives the piece: keep bitfield, pipeline EWMA,
-  # choke posture, and any buffered-but-unparsed wire bytes (a poll may
-  # have read half a frame), drop per-piece assembly, and poll posture
-  # messages while idle so Haves never go stale. The poll re-arms
-  # itself; the deadline closes connections the swarm abandoned.
-  # Stale answers from timed-out requests stay remembered for the last
-  # two finished pieces in completion order: rarest-first rarely
-  # finishes sequentially, so index arithmetic would drop a still-
-  # expected key. Anything older fails closed.
+  defp run([{:idle} | _rest], state), do: {:noreply, become_idle(state)}
+  defp run([{:stop, reason} | _rest], state), do: {:stop, reason, state}
+  defp run([], state), do: {:noreply, state}
+
   defp become_idle(state) do
-    finished = [state.piece_index | state.finished] |> Enum.take(2)
-
-    state = %{
+    %{
       state
       | piece_index: nil,
-        piece_hash: nil,
-        blocks: [],
-        inflight: [],
-        received: %{},
-        deadline_at: nil,
         idle_since: state.clock.monotonic_ms(),
-        idle_gen: state.idle_gen + 1,
-        finished: finished,
-        stale: MapSet.filter(state.stale, fn {index, _begin, _length} -> index in finished end)
+        idle_gen: state.idle_gen + 1
     }
-
-    {:noreply, schedule_idle_poll(state)}
+    |> schedule_idle_poll()
   end
 
-  # Cleared requests may still be answered: their late responses arrive
-  # as duplicates, so remember them for the stale check instead of
-  # treating them as protocol errors when they land on a later piece.
-  defp drop_inflight(%{inflight: []} = state), do: state
+  # The view is the peer at this instant; PeerTransfer never reads the
+  # clock or PeerState itself.
+  defp view(state, index \\ nil) do
+    index = index || state.piece_index
 
-  defp drop_inflight(state) do
-    keys =
-      MapSet.new(state.inflight, fn {begin, length} -> {state.piece_index, begin, length} end)
-
-    %{state | inflight: [], stale: MapSet.union(state.stale, keys)}
+    %{
+      now: state.clock.monotonic_ms(),
+      peer_choking: state.peer_state.peer_choking,
+      allowed: state.fast and index != nil and MapSet.member?(state.allowed, index),
+      bitfield_seen: state.bitfield_seen,
+      peer_has_piece: peer_has_piece?(state, index)
+    }
   end
 
-  # Give up with the missing set published: the report lets the coordinator
-  # requeue exactly these blocks for another worker.
-  defp give_up(state) do
-    missing =
-      for {begin, length} <- state.blocks, not Map.has_key?(state.received, begin) do
-        {begin, length}
-      end
+  defp peer_has_piece?(_state, nil), do: true
 
-    case state.report_to do
-      nil -> :ok
-      pid -> send(pid, {:piece_timeout, state.piece_index, missing})
-    end
-
-    {:stop, {:piece_timeout, state.piece_index, missing}, state}
-  end
-
-  defp complete?(state) do
-    Enum.sum(Enum.map(state.received, fn {_begin, block} -> byte_size(block) end)) ==
-      piece_size(state) and piece_size(state) > 0
-  end
-
-  defp piece_size(state) do
-    Enum.sum(Enum.map(state.blocks, fn {_begin, length} -> length end))
-  end
-
-  defp sendable?(state) do
-    (not state.peer_state.peer_choking or allowed_piece?(state)) and
-      length(state.inflight) < state.pipeline.depth and next_block(state) != nil and
-      peer_may_have?(state)
-  end
-
-  # BEP-6 fast-start: the peer serves these pieces even while choking.
-  defp allowed_piece?(%{fast: true, allowed: allowed, piece_index: index}),
-    do: MapSet.member?(allowed, index)
-
-  defp allowed_piece?(_state), do: false
-
-  defp peer_may_have?(state) do
-    not state.bitfield_seen or
-      state.piece_index in PeerState.available_indices(state.peer_state)
-  end
-
-  defp next_block(state) do
-    Enum.find(state.blocks, fn {begin, _length} ->
-      not Map.has_key?(state.received, begin) and List.keyfind(state.inflight, begin, 0) == nil
-    end)
-  end
-
-  # Send while the peer may have more for us and the pipeline has room,
-  # then wait for answers. A send failure stops fail-closed.
-  defp fill_pipeline(state) do
-    if sendable?(state) do
-      {begin, length} = next_block(state)
-      request = %Request{index: state.piece_index, begin: begin, length: length}
-
-      case send_message(state, request) do
-        {:ok, state} ->
-          fill_pipeline(%{
-            state
-            | inflight: [{begin, length} | state.inflight],
-              last_send_at: state.clock.monotonic_ms()
-          })
-
-        {:error, reason} ->
-          {:stop, reason, state}
-      end
-    else
-      await_message(state)
-    end
-  end
-
-  defp await_message(state) do
-    case recv_message(state) do
-      {:ok, message, state} ->
-        dispatch(state, message)
-
-      {:error, :mid_frame_timeout} ->
-        give_up(state)
-
-      {:error, :peer_timeout} ->
-        cond do
-          deadline_exceeded?(state) ->
-            give_up(state)
-
-          state.pipeline.consecutive_timeouts + 1 >= @max_consecutive_timeouts ->
-            # A timeout mid-frame leaves the stream desynchronized, so
-            # sustained silence can never complete: give up and let a
-            # fresh connection retry instead of spinning to the deadline.
-            give_up(%{state | pipeline: PeerPipeline.note_timeout(state.pipeline)})
-
-          true ->
-            # Congestion signal, not death: halve the depth, drop the
-            # unanswered batch for re-request, and keep serving. Poison
-            # peers (zero bytes) trip the first-byte deadline instead.
-            pipeline = PeerPipeline.note_timeout(state.pipeline)
-            serve(drop_inflight(%{state | pipeline: pipeline}))
-        end
-
-      {:error, reason} ->
-        {:stop, reason, state}
-    end
+  defp peer_has_piece?(state, index) do
+    index in PeerState.available_indices(state.peer_state)
   end
 
   # Peer postures evolve the shared PeerState; requests for our bytes are
   # ignored (kog.8 never serves uploads); pieces assemble below.
-  defp dispatch(state, %Piece{} = message), do: handle_piece(state, message)
-  defp dispatch(state, %Request{}), do: serve(state)
-  defp dispatch(state, %Cancel{}), do: serve(state)
-  defp dispatch(state, %KeepAlive{}), do: serve(state)
+  defp dispatch(state, %Piece{index: index, begin: begin, block: block}),
+    do: step(state, {:piece, index, begin, block})
+
+  defp dispatch(state, %Request{}), do: step(state, {:tick})
+  defp dispatch(state, %Cancel{}), do: step(state, {:tick})
+  defp dispatch(state, %KeepAlive{}), do: step(state, {:tick})
   # BEP-10 lives outside the posture machine: a handshake merges the
   # peer's map, any other extension id is ignored, and neither disturbs
   # the piece in flight. Unknown ids must not reach PeerState, which
@@ -1024,11 +890,7 @@ defmodule TorrentClient.PeerWorker do
   # Anything not actually inflight is a protocol violation. The
   # fast gate already ran in serve_fast, so none is needed here.
   defp handle_reject(state, %Reject{index: index, begin: begin, length: length}) do
-    if index == state.piece_index and List.keyfind(state.inflight, begin, 0) == {begin, length} do
-      serve(%{state | inflight: List.keydelete(state.inflight, begin, 0)})
-    else
-      {:stop, :unexpected_reject, state}
-    end
+    step(state, {:reject, index, begin, length})
   end
 
   # Later handshakes merge additively; a zero id disables the extension.
@@ -1049,19 +911,12 @@ defmodule TorrentClient.PeerWorker do
         # unchoke spam cannot stall the deadline forever.
         transitioned = match?(%Unchoke{}, message) and state.peer_state.peer_choking
         state = %{state | peer_state: peer_state}
-        state = if transitioned, do: drop_inflight(state), else: state
-        state = if transitioned, do: fresh_window(state), else: state
         report_availability(state, message)
-        serve(state)
+        step(state, if(transitioned, do: {:unchoked}, else: {:tick}))
 
       {:error, reason} ->
         {:stop, reason, state}
     end
-  end
-
-  defp fresh_window(state) do
-    now = state.clock.monotonic_ms()
-    %{state | served_at: now, deadline_at: now + state.piece_timeout}
   end
 
   # The coordinator plans rarest-first from these; only bitfield and
@@ -1074,136 +929,64 @@ defmodule TorrentClient.PeerWorker do
 
   defp report_availability(_state, _message), do: :ok
 
-  # Only the exact requested slice is accepted: a short or overlapping
-  # block would poison the assembly and hang the worker on a sum that can
-  # never complete, so anything off-plan is a protocol error stop.
-  defp handle_piece(state, %Piece{index: index, begin: begin, block: block}) do
-    cond do
-      expected_block?(state, index, begin, block) ->
-        now = state.clock.monotonic_ms()
+  defp verify_and_write(state, data) do
+    piece = state.transfer.piece
 
-        pipeline = PeerPipeline.note_received(state.pipeline, state.last_send_at, now)
-        since = state.progress_since + 1
+    if Torrent.verify_hash?(data, piece.hash) do
+      case state.disk.write_piece(state.base_dir, state.info, piece.index, data) do
+        :ok ->
+          Logger.debug("Piece #{piece.index} verified and written")
+          run_event(state, {:written, :ok})
 
-        state = %{
-          state
-          | received: Map.put(state.received, begin, block),
-            pipeline: pipeline,
-            progress_since: since
-        }
-
-        state =
-          if since == 1 or rem(since, @progress_every) == 0 or
-               now - state.last_progress_at >= state.progress_gap do
-            report(state, {:block_progress, index})
-            %{state | last_progress_at: now}
-          else
-            state
-          end
-
-        serve(%{state | inflight: List.keydelete(state.inflight, begin, 0)})
-
-      stale_block?(state, index, begin, block) ->
-        # Late answer to a timed-out request: requested, re-requested,
-        # answered twice, the copies landing after the piece moved on.
-        # Consume it so the stream stays framed, without credit. The
-        # key stays: a second duplicate (double timeout) drops the same
-        # way, and become_idle/1 bounds the set to the last two pieces.
-        Logger.debug("Dropping late duplicate #{index}@#{begin}")
-        serve(state)
-
-      true ->
-        Logger.debug(
-          "Unexpected piece #{index}@#{begin}+#{byte_size(block)} for piece #{state.piece_index}"
-        )
-
-        {:stop, :unexpected_piece, state}
-    end
-  end
-
-  defp expected_block?(state, index, begin, block) do
-    index == state.piece_index and
-      List.keyfind(state.blocks, begin, 0) == {begin, byte_size(block)} and
-      Torrent.validate_block(state.info, index, begin, block) == :ok
-  end
-
-  defp stale_block?(state, index, begin, block) do
-    MapSet.member?(state.stale, {index, begin, byte_size(block)}) and
-      Torrent.validate_block(state.info, index, begin, block) == :ok
-  end
-
-  defp verify_and_write(state) do
-    data = assemble(state)
-
-    if Torrent.verify_hash?(data, state.piece_hash) do
-      write_verified(state, data)
+        {:error, reason} ->
+          {:stop, {:disk_error, reason}, state}
+      end
     else
       {:stop, :piece_mismatch, state}
     end
   end
 
-  defp assemble(state) do
-    state.received
-    |> Enum.sort_by(fn {begin, _block} -> begin end)
-    |> Enum.map_join("", &elem(&1, 1))
-  end
-
-  defp write_verified(state, data) do
-    case state.disk.write_piece(state.base_dir, state.info, state.piece_index, data) do
-      :ok ->
-        Logger.debug("Piece #{state.piece_index} verified and written")
-        report(state, {:piece_complete, self(), state.piece_index})
-        become_idle(state)
-
-      {:error, reason} ->
-        {:stop, {:disk_error, reason}, state}
-    end
-  end
-
   # Best-effort upward reports: the coordinator may be gone, and the
   # worker must never block on it.
-  defp report(%{report_to: nil}, _message), do: :ok
-  defp report(%{report_to: pid}, message), do: send(pid, message)
+  defp report(state, {:piece_missing, index}),
+    do: send_report(state, {:piece_missing, self(), index})
 
-  # Each receive is bounded by the nearer of the adaptive per-message
-  # timeout (triple the observed block latency within floor and the
-  # configured ceiling) and the remaining piece deadline, so a silent
-  # peer trips the deadline instead of hanging on a full recv timeout.
-  defp recv_budget(state) do
-    recv_timeout = PeerPipeline.recv_timeout(state.pipeline, state.recv_timeout)
-    min(recv_timeout, max(state.deadline_at - state.clock.monotonic_ms(), 0))
-  end
+  defp report(state, {:piece_complete, index}),
+    do: send_report(state, {:piece_complete, self(), index})
 
-  # Zero bytes within the first-byte budget is the poison shape: fail
-  # the piece fast so the coordinator's failure budget skips the peer
-  # in seconds instead of after full piece deadlines.
-  defp first_byte_due?(state) do
-    PeerPipeline.first_byte_due?(
-      state.pipeline,
-      state.served_at,
-      state.clock.monotonic_ms(),
-      state.first_byte_timeout
-    )
-  end
+  defp report(state, message), do: send_report(state, message)
 
-  defp recv_message(state) do
-    with {:ok, <<length::32-big>>, state} <- recv_exact(state, 4, recv_budget(state)) do
+  defp send_report(%{report_to: nil}, _message), do: :ok
+  defp send_report(%{report_to: pid}, message), do: send(pid, message)
+
+  defp recv_message(state, budget) do
+    deadline = state.clock.monotonic_ms() + budget
+
+    with {:ok, <<length::32-big>>, state} <-
+           recv_exact(state, 4, time_left(state, deadline, budget)) do
       if length == 0 do
         {:ok, %KeepAlive{}, state}
       else
-        recv_payload(state, length)
+        recv_payload(state, length, deadline, budget)
       end
     end
+  end
+
+  # The budget spans the whole frame: a slow header must not refresh the
+  # payload's allowance, or every frame can spend twice its budget and the
+  # piece deadline slips. The adaptive ceiling still caps each read.
+  defp time_left(state, deadline, budget) do
+    min(budget, max(deadline - state.clock.monotonic_ms(), 0))
   end
 
   # Exact framing: payload holds precisely one message, so the decoded
   # rest is always empty and any error is fail-closed. A declared length
   # beyond anything this torrent can carry stops before buffering.
-  defp recv_payload(state, length) do
+  defp recv_payload(state, length, deadline, budget) do
     if length > max_frame_len(state) do
       {:error, :oversize_frame}
     else
-      with {:ok, payload, state} <- recv_exact(state, length, recv_budget(state)),
+      with {:ok, payload, state} <- recv_exact(state, length, time_left(state, deadline, budget)),
            {:ok, message, _rest} <- PeerMessage.decode(<<length::32-big, payload::binary>>) do
         {:ok, message, state}
       else
