@@ -95,7 +95,7 @@ defmodule TorrentClient.SessionTest do
     sup: sup,
     tmp: tmp
   } do
-    {path, _info, _data} = craft(tmp, "cg", 2)
+    {path, _info, [d0 | _]} = craft(tmp, "cg", 2)
     base = Path.join(tmp, "cg")
     session = start_session(sup, watchdog_timeout: 200)
 
@@ -107,6 +107,7 @@ defmodule TorrentClient.SessionTest do
 
     # First incarnation verifies piece 0 and publishes it, then crashes.
     pid = await_coordinator(raw)
+    :ok = Disk.write_piece(base, :sys.get_state(pid).info, 0, d0)
     send(pid, {:piece_complete, self(), 0})
     assert %{download: %{verified: verified}} = :sys.get_state(pid)
     assert MapSet.member?(verified, 0)
@@ -165,7 +166,7 @@ defmodule TorrentClient.SessionTest do
   # -- subtree supervisor deaths (torrent_client-y4i) ------------------------
 
   test "subtree death restarts from published progress", %{sup: sup, tmp: tmp} do
-    {path, _info, _data} = craft(tmp, "sd", 2)
+    {path, _info, [d0 | _]} = craft(tmp, "sd", 2)
     base = Path.join(tmp, "sd")
     session = start_session(sup, watchdog_timeout: 30_000)
 
@@ -176,6 +177,7 @@ defmodule TorrentClient.SessionTest do
     assert %{status: :downloading} = await_status(session, id, :downloading, 5_000)
 
     pid = await_coordinator(raw)
+    :ok = Disk.write_piece(base, :sys.get_state(pid).info, 0, d0)
     send(pid, {:piece_complete, self(), 0})
     assert %{download: %{verified: verified}} = :sys.get_state(pid)
     assert MapSet.member?(verified, 0)
@@ -200,7 +202,7 @@ defmodule TorrentClient.SessionTest do
     sup: sup,
     tmp: tmp
   } do
-    {path, _info, _data} = craft(tmp, "sk", 2)
+    {path, _info, [d0 | _]} = craft(tmp, "sk", 2)
     base = Path.join(tmp, "sk")
     session = start_session(sup, watchdog_timeout: 30_000)
 
@@ -211,6 +213,7 @@ defmodule TorrentClient.SessionTest do
     assert %{status: :downloading} = await_status(session, id, :downloading, 5_000)
 
     pid = await_coordinator(raw)
+    :ok = Disk.write_piece(base, :sys.get_state(pid).info, 0, d0)
     send(pid, {:piece_complete, self(), 0})
     assert %{download: %{verified: verified}} = :sys.get_state(pid)
     assert MapSet.member?(verified, 0)

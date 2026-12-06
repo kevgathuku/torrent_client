@@ -40,14 +40,10 @@ jobs:
       env:
         MIX_ENV: test
     # Effect errors are matchable atoms or tagged tuples (result-tuples
-    # ADR): string literals can't be branched on, so none may appear in
-    # {:error, ...} positions under lib/.
+    # ADR): string literals can't be branched on. AST check, so doc text
+    # and multiline tuples are handled exactly (see mix check.error_tuples).
     - name: Reject string literals in error tuples
-      run: |
-        if rg -n '\{:error,\s*"' lib/; then
-          echo "error tuples must use atoms, not strings"
-          exit 1
-        fi
+      run: mix check.error_tuples
     # Single suite run: writes cover/lcov.info, uploaded below. The 80%
     # gate lives in the coveralls.io project settings (commit status
     # fails below it); mix.exs keeps the local gate for mix test --cover.

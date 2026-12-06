@@ -141,14 +141,19 @@ defmodule TorrentClient.Coordinator do
     # A crash-restarted coordinator is born with the start opts of its
     # first incarnation, whose `verified` predates everything it
     # published since. Merge the resume file so a restart resumes from
-    # published progress and no later save can regress it.
+    # published progress and no later save can regress it. Neither
+    # source is trusted blindly: the file may hold zeros from a
+    # preallocation, bytes from another run, or bitrot, and a matching
+    # resume would otherwise ship a corrupt "complete". Re-hash each
+    # claimed piece and drop mismatches back to needed.
     verified =
-      Keyword.get(opts, :verified, []) ++
-        TorrentClient.Disk.load_verified(disk, base_dir, %{
-          info_hash: info_hash,
-          total: length(piece_hashes),
-          piece_length: piece_length(info)
-        })
+      (Keyword.get(opts, :verified, []) ++
+         TorrentClient.Disk.load_verified(disk, base_dir, %{
+           info_hash: info_hash,
+           total: length(piece_hashes),
+           piece_length: piece_length(info)
+         }))
+      |> verify_against_disk(disk, base_dir, info, piece_hashes)
 
     {default_network, default_sock} = Transport.pair(transport)
 
@@ -721,6 +726,29 @@ defmodule TorrentClient.Coordinator do
 
   # An assigned-but-unacknowledged piece has no worker serving it: hand
   # it back unless a busy endgame duplicate still does.
+  # Re-hash every resume-claimed piece against its expected hash. The
+  # common path costs one sequential read; drops re-download normally.
+  defp verify_against_disk(indices, disk, base_dir, info, piece_hashes) do
+    {kept, dropped} =
+      Enum.split_with(indices, fn index ->
+        with {:ok, data} <- disk.read_piece(base_dir, info, index),
+             expected when is_binary(expected) <- Enum.at(piece_hashes, index),
+             true <- Torrent.verify_hash?(data, expected) do
+          true
+        else
+          _ -> false
+        end
+      end)
+
+    if dropped != [] do
+      Logger.warning(
+        "resume dropped #{length(dropped)} pieces failing disk verify: #{inspect(Enum.take(dropped, 10))}"
+      )
+    end
+
+    kept
+  end
+
   # Progress reports stay fresher than half the stall budget: slow
   # trickles report on a time bound, so the watchdog never mistakes a
   # slow peer for a stalled one even with sub-second budgets.
