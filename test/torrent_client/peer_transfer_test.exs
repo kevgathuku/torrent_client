@@ -271,6 +271,22 @@ defmodule TorrentClient.PeerTransferTest do
     assert {:recv, 1_000} = List.last(actions)
   end
 
+  test "default init fills the pipeline five deep" do
+    {_transfer, actions} = assign(init(), 0, 10 * @block)
+
+    assert requests(actions) == for(i <- 0..4, do: {i * @block, @block})
+  end
+
+  test "a slow block past the progress gap reports even off cadence" do
+    {transfer, _} = assign(init(), 0, 5 * @block)
+    {transfer, _} = PeerTransfer.handle(transfer, {:piece, 0, 0, block(0)}, view(now: 0))
+
+    {_transfer, actions} =
+      PeerTransfer.handle(transfer, {:piece, 0, @block, block(1)}, view(now: 2_000))
+
+    assert {:report, {:block_progress, 0}} in actions
+  end
+
   test "unknown events are the worker's business: no state change, no actions" do
     {transfer, _} = assign(init(), 0, @block)
 
