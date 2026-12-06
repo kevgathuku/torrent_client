@@ -13,7 +13,9 @@ defmodule TorrentClient.FastSet do
   @default_size 10
 
   @doc "Generates up to `k` unique indices in `0..count-1` for `ip`."
-  @spec generate(:inet.ip_address(), binary(), pos_integer(), pos_integer()) :: [non_neg_integer()]
+  @spec generate(:inet.ip_address(), binary(), pos_integer(), pos_integer()) :: [
+          non_neg_integer()
+        ]
   def generate(ip, info_hash, count, k \\ @default_size)
 
   def generate({a, b, c, _d}, info_hash, count, k) when count > 0 do

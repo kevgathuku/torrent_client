@@ -81,9 +81,7 @@ defmodule TorrentClient.MetadataWorker do
       {:ok, :ok}
     else
       false -> {:error, :info_hash_mismatch}
-      {:ok, %Handshake{}} -> {:error, :info_hash_mismatch}
       {:error, reason} -> {:error, reason}
-      _other -> {:error, :bad_greeting}
     end
   end
 

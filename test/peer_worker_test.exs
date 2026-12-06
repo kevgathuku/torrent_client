@@ -256,7 +256,6 @@ defmodule PeerWorkerTest do
     sock
   end
 
-
   defp serve_piece(sock, data) do
     {:ok, %Request{index: 0, begin: begin, length: length}, <<>>} = recv_frame(sock)
     true = length <= 16_384

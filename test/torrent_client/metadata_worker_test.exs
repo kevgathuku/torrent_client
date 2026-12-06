@@ -52,6 +52,34 @@ defmodule TorrentClient.MetadataWorkerTest do
     assert_receive :seed_done, 5_000
   end
 
+  test "wrong peer info-hash stops without requesting", %{info_hash: _info_hash} do
+    {listen, port} = listen!()
+
+    spawn(fn ->
+      {:ok, sock} = :gen_tcp.accept(listen, 5_000)
+      {:ok, _} = :gen_tcp.recv(sock, 68, 5_000)
+
+      :ok =
+        :gen_tcp.send(
+          sock,
+          Handshake.init(:crypto.strong_rand_bytes(20), @fake_id) |> Handshake.serialize()
+        )
+
+      {:error, :closed} = :gen_tcp.recv(sock, 4, 5_000)
+    end)
+
+    Process.flag(:trap_exit, true)
+
+    {:ok, pid} =
+      MetadataWorker.start_link(
+        peer: %Peer{ip_tuple: {127, 0, 0, 1}, port: port},
+        info_hash: :crypto.strong_rand_bytes(20),
+        recv_timeout: 2_000
+      )
+
+    assert_receive {:EXIT, ^pid, :info_hash_mismatch}, 5_000
+  end
+
   test "reject stops for a fresh peer", %{info_hash: info_hash} do
     {listen, port} = listen!()
 

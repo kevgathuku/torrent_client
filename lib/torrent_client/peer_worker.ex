@@ -614,19 +614,19 @@ defmodule TorrentClient.PeerWorker do
   defp send_allowed_fast(state, peer_hs) do
     if Handshake.supports_fast?(peer_hs) do
       with {:ok, count} <- Torrent.piece_count(state.info) do
-        Enum.reduce_while(
-          FastSet.generate(state.peer.ip_tuple, state.info_hash, count),
-          {:ok, state},
-          fn index, {:ok, st} ->
-            case send_message(st, %AllowedFast{index: index}) do
-              {:ok, st} -> {:cont, {:ok, st}}
-              {:error, reason} -> {:halt, {:error, reason}}
-            end
-          end
-        )
+        send_allowed_set(state, FastSet.generate(state.peer.ip_tuple, state.info_hash, count))
       end
     else
       {:ok, state}
+    end
+  end
+
+  defp send_allowed_set(state, []), do: {:ok, state}
+
+  defp send_allowed_set(state, [index | rest]) do
+    case send_message(state, %AllowedFast{index: index}) do
+      {:ok, state} -> send_allowed_set(state, rest)
+      {:error, _} = err -> err
     end
   end
 

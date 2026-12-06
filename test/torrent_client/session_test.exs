@@ -14,8 +14,8 @@ defmodule TorrentClient.SessionTest do
   setup :set_mox_private
   setup :verify_on_exit!
 
-  alias TorrentClient.{Disk, Session}
   alias Peer
+  alias TorrentClient.{Disk, Session}
 
   import TorrentSeeds,
     only: [
@@ -1534,12 +1534,14 @@ defmodule TorrentClient.SessionTest do
     test "a magnet resolves to metadata and downloads", %{session: session, tmp: tmp} do
       data = for _ <- 1..2, do: :crypto.strong_rand_bytes(16_384)
       hashes = Enum.map(data, &:crypto.hash(:sha, &1))
+
       info = %{
         "length" => 2 * 16_384,
         "name" => "mag.bin",
         "piece length" => 16_384,
         "pieces" => Enum.join(hashes)
       }
+
       metadata = Bento.encode!(info)
       info_hash = :crypto.hash(:sha, metadata)
       hex = Base.encode16(info_hash)
@@ -1552,7 +1554,8 @@ defmodule TorrentClient.SessionTest do
       base = Path.join(tmp, "mag")
 
       assert {:ok, ^hex} =
-               Session.add_magnet(uri,
+               Session.add_magnet(
+                 uri,
                  [base_dir: base, peers: [%Peer{ip_tuple: {127, 0, 0, 1}, port: port}]],
                  session
                )
@@ -1582,7 +1585,10 @@ defmodule TorrentClient.SessionTest do
       uri = "magnet:?xt=urn:btih:#{hex}"
 
       {listen, port} = magnet_listen!()
-      spawn(fn -> magnet_seed_loop(listen, :crypto.hash(:sha, metadata), metadata, data, self(), 1) end)
+
+      spawn(fn ->
+        magnet_seed_loop(listen, :crypto.hash(:sha, metadata), metadata, data, self(), 1)
+      end)
 
       base = Path.join(tmp, "dup")
       opts = [base_dir: base, peers: [%Peer{ip_tuple: {127, 0, 0, 1}, port: port}]]
@@ -1610,7 +1616,13 @@ defmodule TorrentClient.SessionTest do
   defp magnet_metadata_seed(sock, info_hash, metadata) do
     {:ok, bytes} = :gen_tcp.recv(sock, 68, 5_000)
     {:ok, %Handshake{info_hash: ^info_hash}} = Handshake.deserialize(bytes)
-    :ok = :gen_tcp.send(sock, Handshake.init(info_hash, "FFFFFFFFFFFFFFFFFFFF") |> Handshake.serialize())
+
+    :ok =
+      :gen_tcp.send(
+        sock,
+        Handshake.init(info_hash, "FFFFFFFFFFFFFFFFFFFF") |> Handshake.serialize()
+      )
+
     {:ok, %PeerMessage.Interested{}, <<>>} = magnet_recv(sock)
     {:ok, %PeerMessage.Unchoke{}, <<>>} = magnet_recv(sock)
     {:ok, %PeerMessage.HaveNone{}, <<>>} = magnet_recv(sock)
@@ -1626,37 +1638,49 @@ defmodule TorrentClient.SessionTest do
   end
 
   defp magnet_serve_metadata(sock, metadata, ext_id) do
-    total = byte_size(metadata)
-
     Stream.iterate(0, &(&1 + 1))
     |> Enum.reduce_while(:ok, fn piece, :ok ->
-      case magnet_recv(sock) do
-        {:ok, %PeerMessage.Extended{ext_id: ^ext_id, payload: req}, <<>>} ->
-          {:request, ^piece} = TorrentClient.Metadata.parse(req)
-          first = piece * TorrentClient.Metadata.piece_size()
-          bytes = binary_part(metadata, first, min(TorrentClient.Metadata.piece_size(), total - first))
-
-          :ok =
-            magnet_send(
-              sock,
-              %PeerMessage.Extended{
-                ext_id: ext_id,
-                payload: TorrentClient.Metadata.data(piece, total, bytes)
-              }
-            )
-
-          if first + byte_size(bytes) >= total, do: {:halt, :ok}, else: {:cont, :ok}
-
-        _other ->
-          {:halt, :ok}
-      end
+      magnet_serve_piece(sock, metadata, ext_id, piece)
     end)
+  end
+
+  defp magnet_serve_piece(sock, metadata, ext_id, piece) do
+    total = byte_size(metadata)
+
+    case magnet_recv(sock) do
+      {:ok, %PeerMessage.Extended{ext_id: ^ext_id, payload: req}, <<>>} ->
+        {:request, ^piece} = TorrentClient.Metadata.parse(req)
+        first = piece * TorrentClient.Metadata.piece_size()
+
+        bytes =
+          binary_part(metadata, first, min(TorrentClient.Metadata.piece_size(), total - first))
+
+        :ok =
+          magnet_send(
+            sock,
+            %PeerMessage.Extended{
+              ext_id: ext_id,
+              payload: TorrentClient.Metadata.data(piece, total, bytes)
+            }
+          )
+
+        if first + byte_size(bytes) >= total, do: {:halt, :ok}, else: {:cont, :ok}
+
+      _other ->
+        {:halt, :ok}
+    end
   end
 
   defp magnet_piece_seed(sock, info_hash, data) do
     {:ok, bytes} = :gen_tcp.recv(sock, 68, 5_000)
     {:ok, %Handshake{info_hash: ^info_hash}} = Handshake.deserialize(bytes)
-    :ok = :gen_tcp.send(sock, Handshake.init(info_hash, "FFFFFFFFFFFFFFFFFFFF") |> Handshake.serialize())
+
+    :ok =
+      :gen_tcp.send(
+        sock,
+        Handshake.init(info_hash, "FFFFFFFFFFFFFFFFFFFF") |> Handshake.serialize()
+      )
+
     {:ok, %PeerMessage.Interested{}, <<>>} = magnet_recv(sock)
     {:ok, %PeerMessage.Unchoke{}, <<>>} = magnet_recv(sock)
     {:ok, %PeerMessage.Extended{}, <<>>} = magnet_recv(sock)
@@ -1678,7 +1702,11 @@ defmodule TorrentClient.SessionTest do
         :ok =
           magnet_send(
             sock,
-            %PeerMessage.Piece{index: index, begin: begin, block: binary_part(Enum.at(data, index), begin, length)}
+            %PeerMessage.Piece{
+              index: index,
+              begin: begin,
+              block: binary_part(Enum.at(data, index), begin, length)
+            }
           )
 
         magnet_serve_pieces(sock, data)

@@ -30,7 +30,15 @@ defmodule TorrentClient.Session do
 
   require Logger
 
-  alias TorrentClient.{Announcer, Config, Disk, Magnet, MetadataWorker, SessionLookup, TorrentSupervisor}
+  alias TorrentClient.{
+    Announcer,
+    Config,
+    Disk,
+    Magnet,
+    MetadataWorker,
+    SessionLookup,
+    TorrentSupervisor
+  }
 
   # Subtree deaths tolerated before a downloading torrent goes terminal.
   # One death already implies a coordinator crash loop (bounded inside
@@ -314,7 +322,6 @@ defmodule TorrentClient.Session do
     end
   end
 
-
   # Live download progress: status shows verified/total while downloading.
   # Stale progress never overwrites an entry.
   def handle_info({:piece_progress, raw, %{verified: verified, total: total}}, state) do
@@ -373,7 +380,8 @@ defmodule TorrentClient.Session do
 
   defp find_by_fetch_mon(state, ref) do
     Enum.find_value(state.torrents, :error, fn {raw, entry} ->
-      if Map.get(entry, :status) == :fetching_metadata and Map.has_key?(Map.get(entry, :fetch, %{}), ref) do
+      if Map.get(entry, :status) == :fetching_metadata and
+           Map.has_key?(Map.get(entry, :fetch, %{}), ref) do
         {:ok, raw, entry, ref}
       end
     end)
@@ -381,7 +389,8 @@ defmodule TorrentClient.Session do
 
   defp find_by_fetch_pid(state, pid) do
     Enum.find_value(state.torrents, :error, fn {raw, entry} ->
-      if Map.get(entry, :status) == :fetching_metadata and pid in Map.values(Map.get(entry, :fetch, %{})) do
+      if Map.get(entry, :status) == :fetching_metadata and
+           pid in Map.values(Map.get(entry, :fetch, %{})) do
         {:ok, raw, entry}
       end
     end)
@@ -415,7 +424,9 @@ defmodule TorrentClient.Session do
     with {:ok, decoded} <- Bento.decode(bytes),
          true <- is_map(decoded),
          true <- Torrent.info_hash(decoded) == entry.id do
-      torrent_bytes = Bento.encode!(%{"announce" => List.first(entry.trackers, ""), "info" => decoded})
+      torrent_bytes =
+        Bento.encode!(%{"announce" => List.first(entry.trackers, ""), "info" => decoded})
+
       :ok = state.disk.write(entry.path, torrent_bytes)
       state = %{state | torrents: Map.delete(state.torrents, raw)}
       entry = Map.delete(entry, :fetch)
@@ -438,7 +449,11 @@ defmodule TorrentClient.Session do
       _ ->
         Logger.warning("Magnet #{entry.id} fetched bytes failed verification; exhausted")
 
-        {:noreply, %{state | torrents: Map.put(state.torrents, raw, %{entry | status: :exhausted, fetch: %{}})}}
+        {:noreply,
+         %{
+           state
+           | torrents: Map.put(state.torrents, raw, %{entry | status: :exhausted, fetch: %{}})
+         }}
     end
   end
 
@@ -840,7 +855,9 @@ defmodule TorrentClient.Session do
     {_pid, mon} =
       spawn_monitor(fn -> send(server, {:announced, ref, announce_peers(edge, entry)}) end)
 
-    pending = Map.put(state.pending, ref, %{raw: entry.raw, torrent: torrent, mon: mon, kind: :pieces})
+    pending =
+      Map.put(state.pending, ref, %{raw: entry.raw, torrent: torrent, mon: mon, kind: :pieces})
+
     entry = Map.put(entry, :announce_ref, ref)
 
     {:ok, entry.id,
