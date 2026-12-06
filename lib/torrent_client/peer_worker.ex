@@ -49,6 +49,8 @@ defmodule TorrentClient.PeerWorker do
 
   @block_size 16_384
   @handshake_size 68
+  # BEP-10 reserves extended-message id 0 for the handshake.
+  @ext_handshake_id Extension.handshake_id()
   @recv_timeout 10_000
   @max_inflight 5
   # Progress reports batch at this cadence (plus the first block as the
@@ -573,7 +575,7 @@ defmodule TorrentClient.PeerWorker do
   defp maybe_send_ext(state, peer_hs) do
     if Handshake.supports_extensions?(peer_hs) do
       {:ok, payload} = Extension.encode_handshake(state.our_extensions)
-      send_message(state, %Extended{ext_id: 0, payload: payload})
+      send_message(state, %Extended{ext_id: @ext_handshake_id, payload: payload})
     else
       {:ok, state}
     end
@@ -819,7 +821,7 @@ defmodule TorrentClient.PeerWorker do
   defp track(state, %Have{}), do: %{state | bitfield_seen: true}
   defp track(state, _message), do: state
 
-  defp track_ext(state, %Extended{ext_id: 0, payload: payload}) do
+  defp track_ext(state, %Extended{ext_id: @ext_handshake_id, payload: payload}) do
     {:ok, peer_map} = Extension.decode_handshake(payload)
     %{state | ext_map: merge_ext(state.ext_map, peer_map)}
   end
