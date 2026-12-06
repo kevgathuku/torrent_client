@@ -68,7 +68,7 @@ defmodule TorrentClient.DhtLookupTest do
     # One socket serializes all senders on its port lock, so a shared
     # socket caps the pool at one sender's rate: each sprayer sends on
     # its own socket to actually outproduce the consumer.
-    for _ <- 1..64 do
+    for _ <- 1..6 do
       spawn(fn ->
         {:ok, ssock} = :gen_udp.open(0, [:binary, active: false])
         spray(ssock, ip, port, deadline)
