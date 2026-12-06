@@ -210,6 +210,8 @@ defmodule MsePeerTest do
       :ok = :gen_tcp.send(sock, Handshake.init(info_hash, @fake_id) |> Handshake.serialize())
       {:ok, %Interested{}, <<>>} = recv_frame(sock)
       {:ok, %Unchoke{}, <<>>} = recv_frame(sock)
+      # The worker's BEP-10 handshake follows Unchoke (its hs sets the bit).
+      {:ok, %PeerMessage.Extended{ext_id: 0}, <<>>} = recv_frame(sock)
       send_message(sock, %Bitfield{bits: <<0b10000000>>})
       send_message(sock, %Unchoke{})
       serve_piece(sock, data)

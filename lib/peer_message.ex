@@ -65,10 +65,17 @@ defmodule PeerMessage do
     defstruct [:index, :begin, :length]
   end
 
+  defmodule Extended do
+    @moduledoc "BEP-10 extended message: per-peer extension id plus payload."
+    @enforce_keys [:ext_id, :payload]
+    defstruct [:ext_id, :payload]
+  end
+
   alias __MODULE__.{
     Bitfield,
     Cancel,
     Choke,
+    Extended,
     Have,
     Interested,
     KeepAlive,
@@ -100,6 +107,11 @@ defmodule PeerMessage do
 
   def encode(%Cancel{index: index, begin: begin, length: length}) do
     encode_sized(8, <<index::32-big, begin::32-big, length::32-big>>, length)
+  end
+
+  def encode(%Extended{ext_id: ext_id, payload: payload})
+      when ext_id in 0..255 and is_binary(payload) do
+    {:ok, <<byte_size(payload) + 2::32-big, 20, ext_id, payload::binary>>}
   end
 
   defp encode_sized(id, payload, size) when size in 1..@max_block_length do
@@ -145,6 +157,10 @@ defmodule PeerMessage do
   defp decode_message(<<8, index::32-big, begin::32-big, length::32-big>>, rest)
        when length in 1..@max_block_length do
     {:ok, %Cancel{index: index, begin: begin, length: length}, rest}
+  end
+
+  defp decode_message(<<20, ext_id, payload::binary>>, rest) do
+    {:ok, %Extended{ext_id: ext_id, payload: payload}, rest}
   end
 
   defp decode_message(<<6, _::binary>>, _rest), do: {:error, :block_out_of_bounds}
