@@ -32,6 +32,20 @@ defmodule Tracker do
   defp maybe_put(params, _key, nil), do: params
   defp maybe_put(params, key, value), do: Map.put(params, key, value)
 
+  @doc """
+  Redact a URL for logs: userinfo and query routinely carry account
+  credentials (tracker passkeys, webseed signed queries), while the
+  file log records debug-and-up. Host, port, and path stay for debugging.
+  """
+  @spec sanitize_url(term()) :: String.t()
+  def sanitize_url(url) when is_binary(url) do
+    URI.parse(url) |> Map.merge(%{userinfo: nil, query: nil}) |> to_string()
+  rescue
+    _ -> "[unparseable url]"
+  end
+
+  def sanitize_url(other), do: inspect(other)
+
   # Byte-wise percent-encoding (RFC 3986): default query encoders render
   # space as `+`, corrupting binary hashes that contain 0x20.
   defp encode_param(bytes) do

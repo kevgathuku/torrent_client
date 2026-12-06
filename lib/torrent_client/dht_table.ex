@@ -51,6 +51,18 @@ defmodule TorrentClient.DhtTable do
     %{table | buckets: Enum.map(table.buckets, &drop_from(&1, id))}
   end
 
+  @doc "Endpoint currently stored for `id`, if any (a rebind displaces it)."
+  @spec member_endpoint(t(), binary()) ::
+          {:ok, :inet.ip_address(), :inet.port_number()} | :error
+  def member_endpoint(%__MODULE__{buckets: buckets}, id) when byte_size(id) == 20 do
+    buckets
+    |> Enum.flat_map(& &1.nodes)
+    |> Enum.find_value(:error, fn
+      {:node, ^id, ip, port} -> {:ok, ip, port}
+      _ -> nil
+    end)
+  end
+
   @doc "Up to `n` known nodes closest to `target`."
   @spec closest(t(), binary(), pos_integer()) :: [node_entry()]
   def closest(%__MODULE__{buckets: buckets}, target, n)

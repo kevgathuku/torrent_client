@@ -433,6 +433,30 @@ defmodule TorrentClient.SessionTest do
     assert %{status: :exhausted} = await_status(session, id, :exhausted, 5_000)
   end
 
+  test "pause and resume during an announce does not strand the torrent", %{
+    sup: sup,
+    tmp: tmp
+  } do
+    # The initial announce cannot resolve before the 200 ms fan-out
+    # budget, so pausing at 50 ms guarantees it is still in flight;
+    # resume starts a second announce, and the stale landing must not
+    # wipe the newer entry's ref — or the torrent strands :downloading
+    # with no timer and no workers.
+    session = start_session(sup, announce_retry_backoffs: [100])
+    {path, _info, _data} = craft(tmp, "race", 1, "udp://127.0.0.1:9/announce")
+    base = Path.join(tmp, "race")
+
+    assert {:ok, id} = Session.add_torrent(path, [base_dir: base], session)
+    Process.sleep(50)
+    assert {:ok, ^id} = Session.pause(id, session)
+    assert {:ok, ^id} = Session.resume(id, session)
+
+    assert %{status: :exhausted} = await_status(session, id, :exhausted, 25_000)
+
+    raw = Base.decode16!(id)
+    refute Map.has_key?(:sys.get_state(session).torrents[raw], :announce_ref)
+  end
+
   test "lifecycle transitions are logged", %{session: session, tmp: tmp} do
     {path, _info, _data} = craft(tmp, "logged", 1)
     base = Path.join(tmp, "logged")
@@ -786,7 +810,10 @@ defmodule TorrentClient.SessionTest do
 
   test "announces carry one stable key per torrent", %{sup: sup, tmp: tmp} do
     test = self()
-    session = start_session(sup, announce_retry_backoffs: [100, 100])
+    # No retries: every announce lands in the mailbox, so the receive
+    # after resume cannot read a stale pre-resume announce and pass
+    # even if resume rotated the key.
+    session = start_session(sup, announce_retry_backoffs: [])
     track_port = start_tracker(test)
 
     {path, _info, _data} = craft(tmp, "key", 1, "udp://127.0.0.1:#{track_port}/announce")

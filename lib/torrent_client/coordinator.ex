@@ -12,10 +12,9 @@ defmodule TorrentClient.Coordinator do
     always arrives first); `:normal` without verification means the peer
     lacks the piece, so it is recorded missing and the piece requeues.
   - Abnormal exits requeue the piece and count against the peer; past the
-    failure budget the peer is skipped. Restarted orphans (the supervisor
-    restarts abnormal exits with the same piece) are terminated on sight,
-    so every live worker is coordinator-assigned — their completion
-    messages still count if they win the race.
+    failure budget the peer is skipped. Workers are temporary, so no
+    orphans ever restart behind the coordinator: every live worker is
+    coordinator-assigned.
   - Endgame (nothing unassigned, pieces still out) duplicates an in-flight
     piece onto an idle peer; the first completion cancels the losers, and
     the losers' `Cancel` messages go out on the wire via kog.4 codec.
@@ -181,7 +180,6 @@ defmodule TorrentClient.Coordinator do
       stall_count: 0
     }
 
-    reap_orphans(state)
     schedule_watchdog(state)
     state = try_assign(state)
 
@@ -207,18 +205,8 @@ defmodule TorrentClient.Coordinator do
     end
   end
 
-  # Crash-path cleanup: terminating the coordinator must not strand live
-  # workers under the sibling supervisor. The next incarnation would reap
-  # them on init, but an explicit sweep here keeps terminal stops quiet
-  # immediately (no orphan restarts against dead seeds). Best-effort: a
-  # dead supervisor simply has nothing to reap.
   @impl true
-  def terminate(:normal, _state), do: :ok
-
-  def terminate(_reason, state) do
-    reap_orphans(state)
-    :ok
-  end
+  def terminate(_reason, _state), do: :ok
 
   # -- worker reports ------------------------------------------------------
 
@@ -304,7 +292,6 @@ defmodule TorrentClient.Coordinator do
             fail_assignment(state, peer, index, reason, assigned_at)
           end
 
-        reap_orphans(state)
         finish_or_exhaust(state)
     end
   end
@@ -357,7 +344,15 @@ defmodule TorrentClient.Coordinator do
         Logger.debug("swarm refill: #{length(peers)} fresh peers")
         known = MapSet.new(state.peers, &peer_key/1)
         fresh = Enum.reject(peers, &(peer_key(&1) in known))
-        state = %{state | peers: state.peers ++ fresh}
+
+        # A refill is a full announce round (tens of seconds): stamp
+        # progress so the already-queued watchdog measures the fresh
+        # workers, not the pre-refill deadline.
+        state = %{
+          state
+          | peers: state.peers ++ fresh,
+            download: DownloadState.note_progress(state.download, state.clock.monotonic_ms())
+        }
 
         if swarm_exhausted?(state),
           do: give_up(state, :swarm_exhausted),
@@ -720,7 +715,6 @@ defmodule TorrentClient.Coordinator do
       # worker up front: otherwise they keep running (and restarting
       # against the dead report_to) with no coordinator left.
       for pid <- Map.keys(state.workers), do: stop_worker(state, pid)
-      reap_orphans(%{state | workers: %{}})
 
       report(state, :download_stalled)
 
@@ -764,29 +758,6 @@ defmodule TorrentClient.Coordinator do
       DynamicSupervisor.terminate_child(state.sup, pid)
     catch
       _, _ -> {:error, :noproc}
-    end
-
-    :ok
-  end
-
-  # -- orphans ---------------------------------------------------------------------
-
-  # The peer supervisor restarts abnormal exits with the same piece; those
-  # restarts are invisible to the coordinator, so terminate any child it
-  # did not start. Their completion messages still count if they win the
-  # race. Never raises: a dead supervisor just means nothing to reap.
-  defp reap_orphans(state) do
-    known = MapSet.new(Map.keys(state.workers))
-
-    try do
-      for {_, pid, _, _} <- DynamicSupervisor.which_children(state.sup),
-          is_pid(pid),
-          not MapSet.member?(known, pid) do
-        DynamicSupervisor.terminate_child(state.sup, pid)
-      end
-    catch
-      # A dead supervisor exits the call; a malformed one should crash.
-      _, _ -> :ok
     end
 
     :ok

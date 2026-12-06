@@ -258,6 +258,64 @@ defmodule TorrentClient.DhtServerTest do
     assert :sys.get_state(server).last_seen == %{}
   end
 
+  test "a lookup rebind drops the displaced endpoint's timestamp" do
+    {server, _pid, _script} = start_server()
+    id = :crypto.strong_rand_bytes(20)
+    old_ep = {{127, 0, 0, 1}, 9995}
+    new_ep = {{127, 0, 0, 1}, 9994}
+
+    GenServer.cast(server, {:learn, [{:node, id, {127, 0, 0, 1}, 9995}], [], 1_000_000})
+    {:ok, _} = DhtServer.port(server)
+    assert %{^old_ep => _} = :sys.get_state(server).last_seen
+
+    # Same id, new endpoint: the contact moves, the old timestamp must go.
+    GenServer.cast(server, {:learn, [{:node, id, {127, 0, 0, 1}, 9994}], [], 2_000_000})
+    {:ok, _} = DhtServer.port(server)
+    assert %{^new_ep => _} = last = :sys.get_state(server).last_seen
+    refute Map.has_key?(last, old_ep)
+  end
+
+  test "a lookup report of our own id records nothing" do
+    {server, _pid, _script} = start_server()
+    own = :sys.get_state(server).node_id
+
+    GenServer.cast(server, {:learn, [{:node, own, {127, 0, 0, 1}, 9993}], [], 1_000_000})
+    {:ok, _} = DhtServer.port(server)
+    assert :sys.get_state(server).last_seen == %{}
+  end
+
+  test "a ping rebind drops the displaced endpoint's timestamp" do
+    {server, _pid, script} = start_server()
+    id = :crypto.strong_rand_bytes(20)
+    old_ep = {{127, 0, 0, 1}, 9992}
+    new_ep = {{127, 0, 0, 1}, 9991}
+
+    ping_from(script, server, {127, 0, 0, 1}, 9992, id)
+    assert %{^old_ep => _} = :sys.get_state(server).last_seen
+
+    ping_from(script, server, {127, 0, 0, 1}, 9991, id)
+    assert %{^new_ep => _} = last = :sys.get_state(server).last_seen
+    refute Map.has_key?(last, old_ep)
+  end
+
+  test "a ping with our own id records nothing" do
+    {server, _pid, script} = start_server()
+    own = :sys.get_state(server).node_id
+
+    ping_from(script, server, {127, 0, 0, 1}, 9990, own)
+    assert :sys.get_state(server).last_seen == %{}
+  end
+
+  # A raw inbound ping from an arbitrary endpoint (the query helper
+  # always uses 9999). The port call after the reply syncs past the
+  # server's learn — the reply is recorded before the learn runs.
+  defp ping_from(script, server, ip, port, id) do
+    txid = :crypto.strong_rand_bytes(2)
+    send(server, {:udp, :fake_sock, ip, port, Dht.encode_query(txid, "ping", %{"id" => id})})
+    assert {:ok, _} = await_reply(script, txid)
+    {:ok, _} = DhtServer.port(server)
+  end
+
   test "supervised shutdown persists learned nodes" do
     fs = scripted_fs()
     name = :"dht_sup_#{:erlang.unique_integer([:positive])}"

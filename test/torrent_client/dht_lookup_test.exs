@@ -65,6 +65,29 @@ defmodule TorrentClient.DhtLookupTest do
              )
   end
 
+  test "a peer split across values does not reassemble into a ghost" do
+    virtual_clock()
+    ih = :crypto.strong_rand_bytes(20)
+    good = %Peer{ip_tuple: {1, 2, 3, 4}, port: 6881}
+    <<head::binary-size(4), tail::binary-size(2)>> = Dht.encode_peers([good])
+
+    script = DhtSocketScript.new(%{respond: %{ih => [head, tail]}})
+    DhtSocketScript.attach(UdpMock, script)
+
+    # Concatenating first would decode the 4+2 split as the good peer;
+    # each value parses alone, so both misaligned halves drop and no
+    # ghost peer enters the table.
+    assert {:ok, %{peers: []}} =
+             DhtLookup.lookup(ih,
+               node_id: :crypto.strong_rand_bytes(20),
+               bootstrap: [{{127, 0, 0, 1}, 9_999}],
+               table: [],
+               timeout_ms: 2_000,
+               udp: UdpMock,
+               clock: ClockMock
+             )
+  end
+
   test "hostnames resolve through the socket seam" do
     virtual_clock()
     script = DhtSocketScript.new()

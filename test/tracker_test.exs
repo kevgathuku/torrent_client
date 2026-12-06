@@ -35,6 +35,16 @@ defmodule TrackerTest do
              TorrentClient.Requests.RequestsMock
   end
 
+  test "sanitize_url redacts credentials but keeps routing info" do
+    assert Tracker.sanitize_url("http://user:pass@tracker.example:8080/announce?passkey=SECRET") ==
+             "http://tracker.example:8080/announce"
+
+    assert Tracker.sanitize_url("udp://tracker.example:1337/announce") ==
+             "udp://tracker.example:1337/announce"
+
+    assert Tracker.sanitize_url(300) == "300"
+  end
+
   @tag torrent_file: TestHelpers.multi_file_torrent()
   test "builds valid tracker url", %{bento_torrent: bento_torrent, tracker_url: tracker_url} do
     assert String.contains?(tracker_url, bento_torrent.announce)

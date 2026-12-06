@@ -127,6 +127,23 @@ defmodule CoordinatorTest do
     pid
   end
 
+  # The refill assigns fresh workers; poll until the assignment lands.
+  defp await_workers(pid, deadline \\ nil) do
+    deadline = deadline || System.monotonic_time(:millisecond) + 5_000
+    state = :sys.get_state(pid)
+
+    cond do
+      map_size(state.workers) > 0 ->
+        state
+
+      System.monotonic_time(:millisecond) > deadline ->
+        raise "timed out waiting for assigned workers"
+
+      true ->
+        Process.sleep(20) && await_workers(pid, deadline)
+    end
+  end
+
   # A supervisor restarts the killed coordinator under the same registry
   # name: wait for the incarnation that is not the one we killed.
   defp await_restart(info_hash, old, tries \\ 200) do
@@ -375,6 +392,47 @@ defmodule CoordinatorTest do
     assert_receive {:torrent_complete, info_hash}, 15_000
     assert info_hash == ctx.info_hash
     assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 10_000
+  end
+
+  test "a slow refill does not read as a stall", ctx do
+    # Frozen clock: init stamps the start, and the refill itself advances
+    # time past the watchdog budget — the post-refill stamp must cover
+    # the blocking announce, or the queued watchdog counts a stall.
+    {:ok, _} = ManualClock.start_link(1_000_000)
+    parent = self()
+    {refuse_listen, refuse_port} = listen!()
+    {hang_listen, hang_port} = listen!()
+
+    spawn(fn -> refuse_loop(refuse_listen, parent, 0) end)
+
+    spawn(fn ->
+      {:ok, _sock} = :gen_tcp.accept(hang_listen, 5_000)
+      Process.sleep(:infinity)
+    end)
+
+    poison = [%Peer{ip_tuple: {127, 0, 0, 1}, port: refuse_port}]
+    fresh = [%Peer{ip_tuple: {127, 0, 0, 1}, port: hang_port}]
+
+    refill = fn ->
+      # The refill is a blocking announce round: time passes while it runs.
+      ManualClock.advance(120_000)
+      send(parent, :refilled)
+      fresh
+    end
+
+    start_sup_unlinked(
+      coord_opts(ctx,
+        peers: poison,
+        max_peer_failures: 1,
+        refill_peers: refill,
+        clock: ManualClock
+      )
+    )
+
+    assert_receive :refilled, 10_000
+    state = await_workers(coord_pid(ctx.info_hash))
+    assert state.download.last_progress == 1_120_000
+    assert state.stall_count == 0
   end
 
   test "refill with only known peers still gives up exhausted", ctx do

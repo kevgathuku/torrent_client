@@ -227,20 +227,24 @@ defmodule TorrentClient.DhtLookup do
 
   defp merge_peers(peers, values) when is_list(values) do
     # Hostile nodes send non-binaries (ints, nested lists): only
-    # binaries reach the compact parser, the rest drop silently. The
-    # parser itself rejects misaligned binaries without raising. Peers
-    # enter the table filtered, like every other source: trackers
-    # would never hand the coordinator an undialable address.
-    binaries = Enum.filter(values, &is_binary/1)
+    # binaries reach the compact parser, the rest drop silently. Each
+    # value parses on its own: concatenating first would let a peer
+    # split across two values dodge the alignment check. Peers enter
+    # the table filtered, like every other source: trackers would never
+    # hand the coordinator an undialable address.
+    found =
+      values
+      |> Enum.filter(&is_binary/1)
+      |> Enum.flat_map(fn bin ->
+        case Dht.decode_peers(bin) do
+          {:ok, decoded} -> decoded
+          {:error, _} -> []
+        end
+      end)
+      |> then(&Enum.uniq(Peer.filter_usable(&1)))
+      |> Enum.take(50)
 
-    case Dht.decode_peers(:erlang.iolist_to_binary(binaries)) do
-      {:ok, found} ->
-        new = Enum.uniq(Peer.filter_usable(found)) -- peers
-        peers ++ new
-
-      {:error, _} ->
-        peers
-    end
+    peers ++ (found -- peers)
   end
 
   defp merge_peers(peers, _), do: peers

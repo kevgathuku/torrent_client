@@ -652,12 +652,18 @@ defmodule TorrentClient.Session do
         start_landed(state, raw, Map.delete(entry, :announce_ref), torrent)
 
       {:ok, entry} ->
-        # Paused, forgotten, or re-added since: leave the newer entry alone.
-        {:noreply,
-         %{
-           state
-           | torrents: Map.update(state.torrents, raw, entry, &Map.delete(&1, :announce_ref))
-         }}
+        # Stale announce (paused, or superseded by a newer announce):
+        # clear the ref only when it is the one that landed, so a newer
+        # announce keeps its ref and still starts its subtree.
+        if Map.get(entry, :announce_ref) == ref do
+          {:noreply,
+           %{
+             state
+             | torrents: Map.update(state.torrents, raw, entry, &Map.delete(&1, :announce_ref))
+           }}
+        else
+          {:noreply, state}
+        end
 
       :error ->
         {:noreply, state}
@@ -854,7 +860,8 @@ defmodule TorrentClient.Session do
     query = fn url ->
       # Logged before the call so blackholed trackers show up as
       # pending queries, not silence, when the fan-out times out.
-      Logger.debug("querying tracker #{url}")
+      # Sanitized: tracker URLs routinely carry account passkeys.
+      Logger.debug("querying tracker #{Tracker.sanitize_url(url)}")
 
       outcome =
         Announcer.query_once(url,
@@ -866,12 +873,17 @@ defmodule TorrentClient.Session do
           key: entry.key
         )
 
-      Logger.debug("tracker #{url}: #{inspect(outcome |> announce_summary())}")
+      Logger.debug(
+        "tracker #{Tracker.sanitize_url(url)}: #{inspect(outcome |> announce_summary())}"
+      )
+
       outcome
     end
 
     # Trackers and DHT race: whichever answers contributes peers, and a
-    # dead tracker never holds up DHT-discovered ones.
+    # dead tracker never blocks DHT-discovered peers — though the subtree
+    # still starts only after the tracker budget lapses, so a sick tracker
+    # delays already-found DHT peers.
     tracker_task =
       Task.async(fn ->
         Announcer.announce_all(urls, query, timeout: timeout, max_concurrency: @announce_fanout)

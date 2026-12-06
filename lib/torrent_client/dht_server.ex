@@ -122,12 +122,8 @@ defmodule TorrentClient.DhtServer do
     now = state.clock.monotonic_ms()
 
     {table, last_seen} =
-      Enum.reduce(nodes, {state.table, state.last_seen}, fn {:node, _id, ip, port} = node,
-                                                            {table, seen} ->
-        case learn_table(table, node) do
-          {:retained, table} -> {table, Map.put(seen, {ip, port}, now)}
-          {:dropped, table} -> {table, seen}
-        end
+      Enum.reduce(nodes, {state.table, state.last_seen}, fn node, {table, seen} ->
+        track_learned(table, seen, state.node_id, node, now)
       end)
 
     to_drop =
@@ -229,12 +225,35 @@ defmodule TorrentClient.DhtServer do
   defp learn(state, id, ip, port) when byte_size(id) == 20 do
     now = state.clock.monotonic_ms()
 
-    case DhtTable.insert(state.table, {:node, id, ip, port}) do
+    {table, seen} =
+      track_learned(state.table, state.last_seen, state.node_id, {:node, id, ip, port}, now)
+
+    %{state | table: table, last_seen: seen}
+  end
+
+  # Learning timestamps only retained contacts: our own id never enters
+  # the table, a rebind displaces the old endpoint (whose timestamp drops
+  # alongside), and full-bucket rejects record nothing. So last_seen keys
+  # stay a subset of table endpoints — bounded by the table, not traffic.
+  defp track_learned(table, seen, node_id, {:node, id, _, _}, _now) when id == node_id do
+    {table, seen}
+  end
+
+  defp track_learned(table, seen, _node_id, {:node, id, ip, port} = node, now) do
+    old = DhtTable.member_endpoint(table, id)
+
+    case DhtTable.insert(table, node) do
       {:ok, table} ->
-        %{state | table: table, last_seen: Map.put(state.last_seen, {ip, port}, now)}
+        seen =
+          case old do
+            {:ok, oip, oport} -> Map.delete(seen, {oip, oport})
+            :error -> seen
+          end
+
+        {table, Map.put(seen, {ip, port}, now)}
 
       {:full, table} ->
-        %{state | table: table}
+        {table, seen}
     end
   end
 
@@ -293,12 +312,5 @@ defmodule TorrentClient.DhtServer do
 
   defp drop_node(%{nodes: nodes} = bucket, ip, port) do
     %{bucket | nodes: Enum.reject(nodes, &match?({:node, _, ^ip, ^port}, &1))}
-  end
-
-  defp learn_table(table, {:node, _id, _ip, _port} = node) do
-    case DhtTable.insert(table, node) do
-      {:ok, table} -> {:retained, table}
-      {:full, table} -> {:dropped, table}
-    end
   end
 end
