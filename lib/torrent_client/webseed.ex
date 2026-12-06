@@ -105,13 +105,21 @@ defmodule TorrentClient.Webseed do
       else
         failure ->
           Logger.debug(
-            "webseed slice miss: base=#{base} range=#{range} reason=#{inspect(failure)}"
+            "webseed slice miss: base=#{sanitize_url(base)} range=#{range} reason=#{inspect(failure)}"
           )
 
           nil
       end
     end)
   end
+
+  # Miss logs name the host and path only: webseed URLs routinely
+  # carry userinfo and signed query credentials.
+  defp sanitize_url(url) when is_binary(url) do
+    URI.parse(url) |> Map.merge(%{userinfo: nil, query: nil}) |> to_string()
+  end
+
+  defp sanitize_url(other), do: inspect(other)
 
   defp safe_get(http, url, range) do
     http.get(url, [{"range", range}])

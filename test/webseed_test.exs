@@ -30,6 +30,7 @@ end
 defmodule WebseedTest do
   use ExUnit.Case, async: true
 
+  import ExUnit.CaptureLog
   import Mox
   setup :verify_on_exit!
 
@@ -155,6 +156,24 @@ defmodule WebseedTest do
              0
            ) ==
              {:ok, data}
+  end
+
+  test "slice-miss logs redact credentials" do
+    url = "https://user:secret@example.com/t/f.bin?token=abc123"
+
+    log =
+      capture_log(fn ->
+        TorrentClient.WebseedHttpMock
+        |> expect(:get, fn ^url, _ -> {:error, :econnrefused} end)
+
+        assert {:error, _} =
+                 Webseed.fetch_piece(TorrentClient.WebseedHttpMock, [url], single_info(), 0)
+      end)
+
+    assert log =~ "example.com"
+    refute log =~ "secret"
+    refute log =~ "abc123"
+    refute log =~ "user:"
   end
 
   test "unknown schemes are never dialed and total failure errors" do
