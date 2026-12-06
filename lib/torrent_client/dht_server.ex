@@ -130,7 +130,8 @@ defmodule TorrentClient.DhtServer do
         reply(state, ip, port, txid, %{"id" => state.node_id})
         learn(state, id, ip, port)
 
-      {:query, txid, "find_node", %{"id" => id, "target" => target}} ->
+      {:query, txid, "find_node", %{"id" => id, "target" => target}}
+      when is_binary(target) and byte_size(target) == 20 ->
         reply(state, ip, port, txid, %{
           "id" => state.node_id,
           "nodes" => nearby(state, target)

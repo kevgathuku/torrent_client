@@ -94,6 +94,17 @@ defmodule TorrentClient.DhtServerTest do
     assert seed in peers
   end
 
+  test "malformed find_node target neither replies nor crashes the node" do
+    {server, port} = start_server()
+    ref = Process.monitor(Process.whereis(server))
+
+    {_txid, reply} = query(port, "find_node", %{"target" => "x"})
+    assert {:error, :timeout} = reply
+
+    refute_receive {:DOWN, ^ref, :process, _, _}, 500
+    {_txid, {:response, _, %{"id" => _}}} = query(port, "ping", %{})
+  end
+
   test "peers_for reads empty when nobody answers" do
     {server, _} = start_server(bootstrap_nodes: [{{127, 0, 0, 1}, 1}])
     task = DhtServer.peers_for(server, :crypto.strong_rand_bytes(20), lookup_timeout: 1_000)
