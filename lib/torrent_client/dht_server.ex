@@ -55,6 +55,11 @@ defmodule TorrentClient.DhtServer do
 
   @impl true
   def init(opts) do
+    # Supervised shutdown must run terminate/2 so the routing table
+    # persists: without trapping, the exit signal kills the node with
+    # an unwritten cache whenever fewer than 25 learns arrived.
+    Process.flag(:trap_exit, true)
+
     port = Keyword.get(opts, :port, 0)
     node_id = Keyword.get(opts, :node_id, Dht.generate_id())
     cache_path = Keyword.get(opts, :dht_cache_path)

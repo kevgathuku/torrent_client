@@ -159,6 +159,26 @@ defmodule TorrentClient.DhtServerTest do
     assert Dht.decode_nodes(nodes) == []
   end
 
+  test "supervised shutdown persists learned nodes" do
+    dir = Path.join(System.tmp_dir(), "dht_sup_#{:erlang.unique_integer([:positive])}")
+    File.mkdir_p!(dir)
+    on_exit(fn -> File.rm_rf!(dir) end)
+    cache = Path.join(dir, "dht.dat")
+
+    name = :"dht_sup_#{:erlang.unique_integer([:positive])}"
+
+    {:ok, sup} =
+      Supervisor.start_link([{DhtServer, [name: name, port: 0, dht_cache_path: cache]}],
+        strategy: :one_for_one
+      )
+
+    node = {:node, :crypto.strong_rand_bytes(20), {127, 0, 0, 1}, 9999}
+    GenServer.cast(name, {:learn, [node], [], System.monotonic_time(:millisecond)})
+    :ok = Supervisor.stop(sup)
+
+    assert %{"nodes" => [%{"port" => 9999}]} = Bento.decode!(File.read!(cache))
+  end
+
   test "peers_for reads empty when nobody answers" do
     {server, _} = start_server(bootstrap_nodes: [{{127, 0, 0, 1}, 1}])
     task = DhtServer.peers_for(server, :crypto.strong_rand_bytes(20), lookup_timeout: 1_000)
