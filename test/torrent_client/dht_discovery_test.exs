@@ -12,7 +12,7 @@ defmodule TorrentClient.DhtDiscoveryTest do
   setup :set_mox_private
   setup :verify_on_exit!
 
-  import TorrentSeeds, only: [craft: 4, seed_for: 2, await_status: 4]
+  import TorrentSeeds, only: [craft: 4, craft: 5, seed_for: 2, await_status: 4]
 
   alias TorrentClient.Session
 
@@ -24,6 +24,42 @@ defmodule TorrentClient.DhtDiscoveryTest do
     on_exit(fn -> File.rm_rf!(tmp) end)
 
     %{sup: sup, name: name, tmp: tmp}
+  end
+
+  test "many hanging trackers do not drop DHT peers", %{sup: sup, tmp: tmp} do
+    ports = hang_trackers(1_200)
+    tiers = [Enum.map(ports, &"udp://127.0.0.1:#{&1}/announce")]
+
+    {path, raw_info, data} =
+      craft(tmp, "many", 1, "udp://127.0.0.1:9/announce", %{"announce-list" => tiers})
+
+    base = Path.join(tmp, "many")
+    seed = seed_for(raw_info, data)
+    lan_seed = %{seed | ip_tuple: lan_ip()}
+    ih = Torrent.info_hash(raw_info) |> Base.decode16!()
+    {:ok, _, dht_port} = DhtNet.start_link(values: %{ih => [lan_seed]})
+    name = :"dht_many_#{:erlang.unique_integer([:positive])}"
+
+    session =
+      start_supervised!(
+        Supervisor.child_spec(
+          {Session,
+           [
+             name: name,
+             supervisor: sup,
+             announce_timeout: 50,
+             announce_retry_backoffs: [],
+             dht: true,
+             dht_name: :"#{name}_dht",
+             dht_bootstrap_nodes: [{{127, 0, 0, 1}, dht_port}],
+             dht_cache_path: Path.join(tmp, "dht-many.dat")
+           ]},
+          id: name
+        )
+      )
+
+    assert {:ok, id} = Session.add_torrent(path, [base_dir: base], session)
+    assert %{status: :complete} = await_status(session, id, :complete, 30_000)
   end
 
   test "a trackerless torrent completes through DHT-discovered peers", %{
@@ -66,6 +102,27 @@ defmodule TorrentClient.DhtDiscoveryTest do
 
     assert {:ok, id} = Session.add_torrent(path, [base_dir: base], session)
     assert %{status: :complete} = await_status(session, id, :complete, 15_000)
+  end
+
+  # Sockets that accept datagrams and never answer: every query
+  # burns its full timeout, so the fan-out spans many batches.
+  defp hang_trackers(n) do
+    for _ <- 1..n do
+      {:ok, sock} = :gen_udp.open(0, [:binary, active: false])
+      {:ok, port} = :inet.port(sock)
+      {sock, port}
+    end
+    |> Enum.map(fn {sock, port} ->
+      spawn_link(fn -> hang_loop(sock) end)
+      port
+    end)
+  end
+
+  defp hang_loop(sock) do
+    case :gen_udp.recv(sock, 0, 10_000) do
+      {:ok, _} -> hang_loop(sock)
+      {:error, _} -> hang_loop(sock)
+    end
   end
 
   # First non-loopback IPv4: the only self-dialable address the DHT

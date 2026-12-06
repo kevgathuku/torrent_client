@@ -834,8 +834,16 @@ defmodule TorrentClient.Session do
     fn -> announce(state, entry, urls) end
   end
 
+  # One announce waits out the whole fan-out: with more trackers than
+  # a batch, later batches still get their timeout each. A fixed wait
+  # would kill the worker mid-fan-out and drop peers already found,
+  # DHT's included.
+  @announce_fanout 8
+
   defp announce(state, entry, urls) do
     timeout = entry.announce_timeout
+    batches = div(length(urls) + @announce_fanout - 1, @announce_fanout)
+    tracker_wait = batches * timeout + 5_000
 
     query = fn url ->
       # Logged before the call so blackholed trackers show up as
@@ -858,11 +866,15 @@ defmodule TorrentClient.Session do
 
     # Trackers and DHT race: whichever answers contributes peers, and a
     # dead tracker never holds up DHT-discovered ones.
-    tracker_task = Task.async(fn -> Announcer.announce_all(urls, query, timeout: timeout) end)
+    tracker_task =
+      Task.async(fn ->
+        Announcer.announce_all(urls, query, timeout: timeout, max_concurrency: @announce_fanout)
+      end)
+
     dht_task = Task.async(fn -> dht_peers(state, entry) end)
 
     tracker_peers =
-      case Task.await(tracker_task, timeout + 5_000) do
+      case Task.await(tracker_task, tracker_wait) do
         {:ok, %{peers: peers}} -> peers
         _ -> []
       end
