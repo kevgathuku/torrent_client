@@ -2,12 +2,10 @@ defmodule TorrentClient.PeerSupervisor do
   @moduledoc """
   One-for-one owner of `TorrentClient.PeerWorker` processes.
 
-  Children are transient: a worker that finishes its piece exits `:normal`
-  and is never restarted, while a crashed worker restarts with a fresh
-  connection. Restart storms are bounded by the intensity below, so a
-  poison peer (or a persistently failing edge) takes the supervisor down
-  instead of spinning forever — the coordinator above (kog.9) restarts
-  from last published progress.
+  Children are temporary: a finished or crashed worker is never
+  restarted here. Retry belongs to the coordinator, which requeues the
+  piece and reassigns within its own failure budgets — so dead-peer
+  churn on public swarms never escalates into a supervisor shutdown.
   """
 
   use DynamicSupervisor

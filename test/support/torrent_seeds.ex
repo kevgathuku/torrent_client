@@ -34,6 +34,15 @@ defmodule TorrentSeeds do
 
   def info_hash(raw_info), do: raw_info |> Torrent.info_hash() |> Base.decode16!()
 
+  # Same shape with the BEP-27 private flag set: tracker-only swarm.
+  def craft_private(tmp, tag, pieces, announce \\ "http://127.0.0.1:9/announce") do
+    {path, raw_info, data} = craft(tmp, tag, pieces, announce)
+    private_info = Map.put(raw_info, "private", 1)
+    bytes = Bento.encode!(%{"announce" => announce, "info" => private_info})
+    File.write!(path, bytes)
+    {path, private_info, data}
+  end
+
   # Full seed: serves every piece on every connection.
   def seed_for(raw_info, data) do
     {listen, port} = listen!()

@@ -32,6 +32,20 @@ defmodule Tracker do
   defp maybe_put(params, _key, nil), do: params
   defp maybe_put(params, key, value), do: Map.put(params, key, value)
 
+  @doc """
+  Redact a URL for logs: userinfo and query routinely carry account
+  credentials (tracker passkeys, webseed signed queries), while the
+  file log records debug-and-up. Host, port, and path stay for debugging.
+  """
+  @spec sanitize_url(term()) :: String.t()
+  def sanitize_url(url) when is_binary(url) do
+    URI.parse(url) |> Map.merge(%{userinfo: nil, query: nil}) |> to_string()
+  rescue
+    _ -> "[unparseable url]"
+  end
+
+  def sanitize_url(other), do: inspect(other)
+
   # Byte-wise percent-encoding (RFC 3986): default query encoders render
   # space as `+`, corrupting binary hashes that contain 0x20.
   defp encode_param(bytes) do
@@ -66,7 +80,11 @@ defmodule Tracker do
     if Map.has_key?(decoded, "peers") or Map.has_key?(decoded, "peers6") do
       with {:ok, v4} <- parse_family(decoded, "peers", :ipv4),
            {:ok, v6} <- parse_family(decoded, "peers6", :ipv6) do
-        {:ok, Peer.filter_usable(v4 ++ v6)}
+        # Log what the coordinator can actually dial: trackers pad
+        # replies with unspecified/zero-port sentinels.
+        usable = Peer.filter_usable(v4 ++ v6)
+        Logger.debug("parsed peers: #{inspect(usable)}")
+        {:ok, usable}
       end
     else
       {:error, :unknown_tracker_response}
@@ -86,7 +104,7 @@ defmodule Tracker do
         {:ok, []}
 
       peers when is_binary(peers) ->
-        peers |> Peer.parse_compact(family) |> tap(&log_parsed/1)
+        Peer.parse_compact(peers, family)
 
       peers when is_list(peers) ->
         parse_dict_peers(peers)
@@ -95,9 +113,6 @@ defmodule Tracker do
         {:error, {:invalid_peers, key}}
     end
   end
-
-  defp log_parsed({:ok, peers}), do: Logger.debug("parsed peers: #{inspect(peers)}")
-  defp log_parsed(_), do: :ok
 
   defp parse_dict_peers(entries) do
     Enum.reduce_while(entries, {:ok, []}, fn

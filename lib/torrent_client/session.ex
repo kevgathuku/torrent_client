@@ -37,6 +37,11 @@ defmodule TorrentClient.Session do
   # the subtree), so a small budget is plenty before giving up.
   @max_subtree_restarts 3
 
+  # Announce retries while an entry has made no progress: a torrent that
+  # never started is not finished. Trackers flap; a few spaced re-announces
+  # heal transient outages without ever spinning forever.
+  @default_announce_retry_backoffs [15_000, 30_000, 60_000, 120_000]
+
   @type torrent_id :: String.t()
   @type status :: :downloading | :paused | :complete | :stalled | :exhausted
 
@@ -44,7 +49,14 @@ defmodule TorrentClient.Session do
   Start the session. Opts: `:name` (default `TorrentClient.Session`),
   `:port` (explicit wins), `:config_path` (port fallback), `:disk`,
   `:udp`, `:supervisor` (default `TorrentClient.SessionSupervisor`),
-  `:announce_timeout` ms (default 10 000), plus coordinator pass-throughs
+  `:announce_timeout` ms (default 35 000: fits two BEP-15 UDP round
+  trips), `:announce_retry_backoffs`
+  (default 15/30/60/120 s), `:dht` (default true: run a DHT node alongside
+  the session), `:dht_name`, `:dht_port`, `:dht_bootstrap_nodes`,
+  `:dht_lookup_timeout` ms (default 12 000), `:dht_cache_path` (defaults
+  to a per-user cache file; nil disables persistence), `:clock`
+  (monotonic-ms impl driving DHT timing), plus
+  coordinator pass-throughs
   (`:max_peers`, `:max_inflight`, `:recv_timeout`, `:piece_timeout`,
   `:watchdog_timeout`, `:encryption`, `:transport`).
   """
@@ -117,6 +129,7 @@ defmodule TorrentClient.Session do
   def init(opts) do
     port = resolve_port(opts)
     Logger.debug("session starting on port #{port}")
+    supervisor = Keyword.get(opts, :supervisor, TorrentClient.SessionSupervisor)
 
     {:ok,
      %{
@@ -126,8 +139,13 @@ defmodule TorrentClient.Session do
        pending: %{},
        disk: Keyword.get(opts, :disk, Disk),
        udp: Keyword.get(opts, :udp, TorrentClient.Udp),
-       supervisor: Keyword.get(opts, :supervisor, TorrentClient.SessionSupervisor),
-       announce_timeout: Keyword.get(opts, :announce_timeout, 10_000),
+       clock: Keyword.get(opts, :clock, TorrentClient.Clock),
+       supervisor: supervisor,
+       dht: start_dht(opts, supervisor),
+       announce_timeout: Keyword.get(opts, :announce_timeout, 35_000),
+       announce_retry_backoffs:
+         Keyword.get(opts, :announce_retry_backoffs, @default_announce_retry_backoffs),
+       dht_lookup_timeout: Keyword.get(opts, :dht_lookup_timeout, 12_000),
        coord_opts:
          Keyword.take(opts, [
            :max_peers,
@@ -263,6 +281,55 @@ defmodule TorrentClient.Session do
     end
   end
 
+  # Live download progress: status shows verified/total while downloading.
+  # Stale progress never overwrites an entry.
+  def handle_info({:piece_progress, raw, %{verified: verified, total: total}}, state) do
+    case Map.fetch(state.torrents, raw) do
+      {:ok, %{status: :downloading, total: ^total} = entry}
+      when is_integer(verified) and verified >= 0 and verified <= total ->
+        {:noreply,
+         %{state | torrents: Map.put(state.torrents, raw, %{entry | verified: verified})}}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  # A re-announce timer fires: another attempt only while the entry
+  # is still waiting with no progress. Paused, completed, progressed,
+  # re-added, or replaced entries drop the stale timer: the incarnation
+  # token distinguishes the entry the timer was armed for from a
+  # same-generation replacement.
+  def handle_info({:retry_announce, raw, gen, token}, state) do
+    case Map.fetch(state.torrents, raw) do
+      {:ok, %{retry_gen: ^gen, incarnation: ^token, status: :downloading} = entry}
+      when entry.verified == entry.initial_verified ->
+        torrent = %{
+          hashes: Torrent.get_piece_hashes(entry.bento),
+          verified:
+            Disk.load_verified(state.disk, entry.base_dir, %{
+              info_hash: entry.raw,
+              total: entry.total,
+              piece_length: piece_length(entry.info)
+            }),
+          peers: nil
+        }
+
+        Logger.info("Torrent #{entry.id} re-announcing (#{entry.retries_left} left)")
+        {:ok, _id, state} = start_announce(state, entry, torrent)
+        {:noreply, state}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  # Session survives unexpected messages with entries intact.
+  def handle_info(msg, state) do
+    Logger.debug("Session ignored unexpected message: #{inspect(msg)}")
+    {:noreply, state}
+  end
+
   defp find_by_sup_ref(state, ref) do
     Enum.find_value(state.torrents, :error, fn {raw, entry} ->
       if entry.sup_ref == ref, do: {:ok, raw, entry}
@@ -335,16 +402,51 @@ defmodule TorrentClient.Session do
 
         entry = publish_progress(entry, report, progress)
 
-        {:noreply,
-         %{
-           state
-           | torrents:
-               Map.put(state.torrents, raw, %{entry | status: status, sup: nil, sup_ref: nil})
-         }}
+        if retryable?(report, entry) do
+          entry = %{entry | status: :downloading, sup: nil, sup_ref: nil}
+          {:noreply, schedule_retry(state, raw, entry)}
+        else
+          {:noreply,
+           %{
+             state
+             | torrents:
+                 Map.put(state.torrents, raw, %{entry | status: status, sup: nil, sup_ref: nil})
+           }}
+        end
 
       :error ->
         {:noreply, state}
     end
+  end
+
+  # A give-up with no progress since add is a never-started torrent, not
+  # a finished one: trackers flap, so re-announce on a bounded backoff
+  # instead of going terminal. Anything verified keeps today's terminal
+  # semantics; completion is never retried.
+  defp retryable?(:torrent_complete, _entry), do: false
+  defp retryable?(_report, %{status: status}) when status != :downloading, do: false
+  defp retryable?(_report, %{retries_left: 0}), do: false
+  defp retryable?(_report, %{verified: v, initial_verified: v}), do: true
+  defp retryable?(_report, _entry), do: false
+
+  # Arm the next re-announce: one backoff step per attempt, bounded by
+  # the schedule. Stale timers die on the generation and incarnation
+  # checks in the timer handler above.
+  defp schedule_retry(state, raw, %{retries_left: left} = entry) when left > 0 do
+    backoffs = state.announce_retry_backoffs
+    delay = Enum.at(backoffs, length(backoffs) - left, List.last(backoffs))
+    gen = entry.retry_gen + 1
+    Process.send_after(self(), {:retry_announce, raw, gen, entry.incarnation}, delay)
+
+    put_in(state.torrents[raw], %{entry | retries_left: left - 1, retry_gen: gen})
+  end
+
+  defp schedule_retry(state, raw, entry) do
+    %{
+      state
+      | torrents:
+          Map.put(state.torrents, raw, %{entry | status: :exhausted, sup: nil, sup_ref: nil})
+    }
   end
 
   # Keep the progress the crashed attempt published: a give-up report
@@ -405,6 +507,49 @@ defmodule TorrentClient.Session do
     end
   end
 
+  # One DHT node per daemon, owned by the session supervisor: a crash
+  # restarts it fresh, and a failed start degrades to tracker-only
+  # discovery instead of failing the session boot.
+  defp start_dht(opts, supervisor) do
+    if Keyword.get(opts, :dht, true) do
+      name = Keyword.get(opts, :dht_name, TorrentClient.DhtServer)
+
+      server_opts = [
+        name: name,
+        port: Keyword.get(opts, :dht_port, 0),
+        udp: Keyword.get(opts, :udp, TorrentClient.Udp),
+        clock: Keyword.get(opts, :clock, TorrentClient.Clock),
+        disk: Keyword.get(opts, :disk, Disk),
+        dht_cache_path:
+          Keyword.get(
+            opts,
+            :dht_cache_path,
+            Application.get_env(:torrent_client, :dht_cache_path, default_cache_path())
+          )
+      ]
+
+      server_opts =
+        case Keyword.fetch(opts, :dht_bootstrap_nodes) do
+          {:ok, nodes} -> Keyword.put(server_opts, :bootstrap_nodes, nodes)
+          :error -> server_opts
+        end
+
+      case DynamicSupervisor.start_child(supervisor, {TorrentClient.DhtServer, server_opts}) do
+        {:ok, _} ->
+          name
+
+        # A restarted session finds its pre-crash node still
+        # supervised: reuse it instead of going tracker-only.
+        {:error, {:already_started, _pid}} ->
+          name
+
+        {:error, reason} ->
+          Logger.warning("DHT node failed to start (#{inspect(reason)}); tracker-only discovery")
+          nil
+      end
+    end
+  end
+
   # -- torrents ----------------------------------------------------------
 
   defp start_torrent(state, path, opts) do
@@ -443,6 +588,11 @@ defmodule TorrentClient.Session do
         restarts: 0,
         status: :downloading,
         verified: length(verified),
+        initial_verified: length(verified),
+        retries_left: length(state.announce_retry_backoffs),
+        retry_gen: 0,
+        incarnation: make_ref(),
+        private: raw_info["private"] == 1,
         total: length(hashes)
       }
 
@@ -467,7 +617,7 @@ defmodule TorrentClient.Session do
   defp start_announce(state, entry, torrent) do
     ref = make_ref()
     server = self()
-    edge = Map.take(state, [:peer_id, :port, :udp])
+    edge = Map.take(state, [:peer_id, :port, :udp, :clock, :dht, :dht_lookup_timeout])
 
     {_pid, mon} =
       spawn_monitor(fn -> send(server, {:announced, ref, announce_peers(edge, entry)}) end)
@@ -502,12 +652,18 @@ defmodule TorrentClient.Session do
         start_landed(state, raw, Map.delete(entry, :announce_ref), torrent)
 
       {:ok, entry} ->
-        # Paused, forgotten, or re-added since: leave the newer entry alone.
-        {:noreply,
-         %{
-           state
-           | torrents: Map.update(state.torrents, raw, entry, &Map.delete(&1, :announce_ref))
-         }}
+        # Stale announce (paused, or superseded by a newer announce):
+        # clear the ref only when it is the one that landed, so a newer
+        # announce keeps its ref and still starts its subtree.
+        if Map.get(entry, :announce_ref) == ref do
+          {:noreply,
+           %{
+             state
+             | torrents: Map.update(state.torrents, raw, entry, &Map.delete(&1, :announce_ref))
+           }}
+        else
+          {:noreply, state}
+        end
 
       :error ->
         {:noreply, state}
@@ -536,10 +692,12 @@ defmodule TorrentClient.Session do
   end
 
   # No peers anywhere (static or announced) and no webseed URLs is not
-  # a failed add: the entry waits exhausted until resume re-announces
-  # into a live swarm. Webseeds alone still start a coordinator.
+  # a failed add: the entry keeps downloading and re-announces on a
+  # bounded backoff, so transient tracker outages heal without a manual
+  # resume. Webseeds alone still start a coordinator.
   defp start_subtree(state, %{webseed_urls: []} = entry, %{peers: []}) do
-    {:ok, entry.id, put_in(state.torrents[entry.raw], %{entry | status: :exhausted})}
+    Logger.info("Torrent #{entry.id} waiting for peers; re-announcing")
+    {:ok, entry.id, schedule_retry(state, entry.raw, entry)}
   end
 
   defp start_subtree(state, entry, torrent) do
@@ -688,13 +846,22 @@ defmodule TorrentClient.Session do
     fn -> announce(state, entry, urls) end
   end
 
+  # One announce waits out the whole fan-out: with more trackers than
+  # a batch, later batches still get their timeout each. A fixed wait
+  # would kill the worker mid-fan-out and drop peers already found,
+  # DHT's included.
+  @announce_fanout 8
+
   defp announce(state, entry, urls) do
     timeout = entry.announce_timeout
+    batches = div(length(urls) + @announce_fanout - 1, @announce_fanout)
+    tracker_wait = batches * timeout + 5_000
 
     query = fn url ->
       # Logged before the call so blackholed trackers show up as
       # pending queries, not silence, when the fan-out times out.
-      Logger.debug("querying tracker #{url}")
+      # Sanitized: tracker URLs routinely carry account passkeys.
+      Logger.debug("querying tracker #{Tracker.sanitize_url(url)}")
 
       outcome =
         Announcer.query_once(url,
@@ -706,18 +873,73 @@ defmodule TorrentClient.Session do
           key: entry.key
         )
 
-      Logger.debug("tracker #{url}: #{inspect(outcome |> announce_summary())}")
+      Logger.debug(
+        "tracker #{Tracker.sanitize_url(url)}: #{inspect(outcome |> announce_summary())}"
+      )
+
       outcome
     end
 
-    case Announcer.announce_all(urls, query, timeout: timeout) do
-      {:ok, %{peers: peers}} ->
-        Logger.debug("announce for #{entry.id}: #{length(peers)} peers")
+    # Trackers and DHT race: whichever answers contributes peers, and a
+    # dead tracker never blocks DHT-discovered peers — though the subtree
+    # still starts only after the tracker budget lapses, so a sick tracker
+    # delays already-found DHT peers.
+    tracker_task =
+      Task.async(fn ->
+        Announcer.announce_all(urls, query, timeout: timeout, max_concurrency: @announce_fanout)
+      end)
+
+    dht_task = Task.async(fn -> dht_peers(state, entry) end)
+
+    tracker_peers =
+      case Task.await(tracker_task, tracker_wait) do
+        {:ok, %{peers: peers}} -> peers
+        _ -> []
+      end
+
+    # Await the DHT crawl in full: add is async, so a slow crawl only
+    # delays the subtree start, never the caller — and a struggling
+    # entry needs the whole window, not a slice of it.
+    dht =
+      case Task.yield(dht_task, state.dht_lookup_timeout + 5_000) || Task.shutdown(dht_task) do
+        {:ok, peers} -> peers
+        _ -> []
+      end
+
+    peers = Enum.uniq_by(tracker_peers ++ dht, &{&1.ip_tuple, &1.port})
+    Logger.debug("announce for #{entry.id}: #{length(peers)} peers")
+    peers
+  end
+
+  # DHT peers ride the same announce path as tracker peers: plain
+  # `%Peer{}`s needing no coordinator branch. Disabled or dead DHT
+  # reads as no peers, never an error. Private torrents stay
+  # tracker-only per BEP-27: their info-hash never touches the DHT.
+  defp dht_peers(%{dht: nil}, _entry), do: []
+
+  defp dht_peers(_state, %{private: true}), do: []
+
+  defp dht_peers(state, entry) do
+    task =
+      TorrentClient.DhtServer.peers_for(state.dht, entry.raw,
+        lookup_timeout: state.dht_lookup_timeout,
+        udp: state.udp,
+        clock: state.clock
+      )
+
+    case Task.await(task, state.dht_lookup_timeout + 5_000) do
+      {:ok, %{peers: peers, nodes: learned, failed: failed, started_at: started_at}} ->
+        GenServer.cast(state.dht, {:learn, learned, failed, started_at})
+        Logger.debug("dht for #{entry.id}: #{length(peers)} peers")
         peers
 
-      {:error, _} ->
+      _ ->
         []
     end
+  rescue
+    _ -> []
+  catch
+    _, _ -> []
   end
 
   defp announce_summary({:ok, %{peers: peers}}), do: "#{length(peers)} peers"
@@ -732,12 +954,19 @@ defmodule TorrentClient.Session do
   end
 
   defp pause_entry(state, raw, %{sup: nil} = entry) do
-    put_in(state.torrents[raw], %{entry | status: :paused})
+    put_in(state.torrents[raw], %{entry | status: :paused, retry_gen: entry.retry_gen + 1})
   end
 
   defp pause_entry(state, raw, entry) do
     stop_sup(state, entry)
-    put_in(state.torrents[raw], %{entry | status: :paused, sup: nil, sup_ref: nil})
+
+    put_in(state.torrents[raw], %{
+      entry
+      | status: :paused,
+        sup: nil,
+        sup_ref: nil,
+        retry_gen: entry.retry_gen + 1
+    })
   end
 
   defp resume_entry(_state, _raw, %{status: :downloading}) do
@@ -767,6 +996,15 @@ defmodule TorrentClient.Session do
         if(entry.peers, do: [peers: entry.peers], else: [])
 
     start_torrent(state, entry.path, opts)
+  end
+
+  # Warm restarts: learned nodes persist in a per-user cache file so a
+  # fresh boot skips cold bootstrap against possibly-dead routers.
+  defp default_cache_path do
+    case System.user_home() do
+      nil -> nil
+      home -> Path.join([home, ".cache", "torrent_client", "dht.dat"])
+    end
   end
 
   # Validate every target before deleting any: a path that no longer

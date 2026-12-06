@@ -38,7 +38,8 @@ defmodule TorrentClient.WebseedHttpClient do
   end
 
   defp async_opts do
-    [:async, {:connect_timeout, @connect_timeout}, {:recv_timeout, @recv_timeout}]
+    # Webseed bursts never wait on the shared pool.
+    [:async, {:pool, false}, {:connect_timeout, @connect_timeout}, {:recv_timeout, @recv_timeout}]
   end
 
   defp await_status(ref, url, headers, left, limit) do
@@ -49,7 +50,9 @@ defmodule TorrentClient.WebseedHttpClient do
       {:hackney_response, ^ref, {:error, reason}} ->
         {:error, reason}
     after
-      @recv_timeout -> {:error, :timeout}
+      @recv_timeout ->
+        stop(ref)
+        {:error, :timeout}
     end
   end
 
@@ -61,7 +64,9 @@ defmodule TorrentClient.WebseedHttpClient do
       {:hackney_response, ^ref, {:error, reason}} ->
         {:error, reason}
     after
-      @recv_timeout -> {:error, :timeout}
+      @recv_timeout ->
+        stop(ref)
+        {:error, :timeout}
     end
   end
 
@@ -106,7 +111,9 @@ defmodule TorrentClient.WebseedHttpClient do
       {:hackney_response, ^ref, {:error, reason}} ->
         {:error, reason}
     after
-      @recv_timeout -> {:error, :timeout}
+      @recv_timeout ->
+        stop(ref)
+        {:error, :timeout}
     end
   end
 

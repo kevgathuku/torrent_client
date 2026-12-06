@@ -5,6 +5,7 @@ defmodule TorrentClient.SessionLookupTest do
   """
 
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias TorrentClient.SessionLookup
 
@@ -49,5 +50,33 @@ defmodule TorrentClient.SessionLookupTest do
     assert {:error, :not_found} = SessionLookup.find(torrents, :atom)
     assert {:error, :not_found} = SessionLookup.find(torrents, 123)
     assert {:error, :not_found} = SessionLookup.find(torrents, nil)
+  end
+
+  property "exact ids always resolve" do
+    check all(raws <- list_of(binary(length: 20), min_length: 1, max_length: 8)) do
+      raws = Enum.uniq(raws)
+      torrents = Map.new(raws, fn raw -> {raw, entry(raw, "p.torrent-#{Base.encode16(raw)}")} end)
+
+      for raw <- raws do
+        assert {:ok, ^raw, _} = SessionLookup.find(torrents, Base.encode16(raw))
+      end
+    end
+  end
+
+  property "shared prefixes fail closed" do
+    check all(
+            head <- binary(length: 1),
+            tail_a <- binary(length: 19),
+            tail_b <- binary(length: 19)
+          ) do
+      a_raw = head <> tail_a
+      b_raw = head <> tail_b
+
+      if a_raw != b_raw do
+        prefix = String.slice(Base.encode16(head), 0, 2)
+        torrents = %{a_raw => entry(a_raw, "a.torrent"), b_raw => entry(b_raw, "b.torrent")}
+        assert {:error, :not_found} = SessionLookup.find(torrents, prefix)
+      end
+    end
   end
 end

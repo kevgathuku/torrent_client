@@ -80,3 +80,54 @@ jobs:
         github-token: ${{ secrets.GITHUB_TOKEN }}
         file: cover/lcov.info
         format: lcov
+    # Per-file coverage table on the job summary page, parsed from the
+    # lcov.info written by `mix coveralls.lcov` above. Runs even when
+    # tests fail so gaps are visible on red builds too.
+    - name: Coverage summary
+      if: always()
+      run: |
+        python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+        import os
+        path = "cover/lcov.info"
+        print("## Coverage per file")
+        if not os.path.exists(path):
+            print("No coverage data (cover/lcov.info missing).")
+        else:
+            files, cur, lf, lh = [], None, 0, 0
+            tlf = tlh = 0
+            def flush():
+                if cur is not None:
+                    files.append((cur, lf, lh))
+            with open(path) as f:
+                for line in f:
+                    line = line.strip()
+                    if line.startswith("SF:"):
+                        flush()
+                        cur = os.path.relpath(line[3:], os.getcwd())
+                        if not cur.startswith("lib/"):
+                            cur = None
+                            continue
+                        lf = lh = 0
+                    elif line.startswith("DA:"):
+                        if cur is None:
+                            continue
+                        _, hits = line[3:].split(",")
+                        lf += 1
+                        tlf += 1
+                        if int(hits) > 0:
+                            lh += 1
+                            tlh += 1
+                    elif line == "end_of_record":
+                        flush()
+                        cur = None
+            flush()
+            files.sort(key=lambda r: (r[2] / r[1] if r[1] else 1, r[0]))
+            total = (tlh / tlf * 100) if tlf else 0
+            print(f"**Total: {total:.1f}% ({tlh}/{tlf} lines)**")
+            print("")
+            print("| File | Coverage | Covered / Total |")
+            print("| --- | ---: | ---: |")
+            for name, lf, lh in files:
+                pct = (lh / lf * 100) if lf else 100.0
+                print(f"| `{name}` | {pct:.1f}% | {lh} / {lf} |")
+        EOF

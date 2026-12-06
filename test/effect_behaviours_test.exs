@@ -24,6 +24,7 @@ defmodule EffectBehavioursTest do
     assert {:write_piece, 4} in TorrentClient.DiskBehaviour.behaviour_info(:callbacks)
     assert {:rename, 2} in TorrentClient.DiskBehaviour.behaviour_info(:callbacks)
     assert {:delete, 1} in TorrentClient.DiskBehaviour.behaviour_info(:callbacks)
+    assert {:mkdir_p, 1} in TorrentClient.DiskBehaviour.behaviour_info(:callbacks)
     assert TorrentClient.Disk.__info__(:attributes)[:behaviour] == [TorrentClient.DiskBehaviour]
     assert TorrentClient.DiskMock.__info__(:functions)[:read] == 1
     assert TorrentClient.DiskMock.__info__(:functions)[:init_layout] == 2
@@ -39,6 +40,19 @@ defmodule EffectBehavioursTest do
     assert TorrentClient.GenTcpSocket.__info__(:attributes)[:behaviour] == [
              TorrentClient.SocketBehaviour
            ]
+  end
+
+  test "udp behaviour exposes one-shot exchanges and session sockets" do
+    assert {:exchange, 5} in TorrentClient.UdpBehaviour.behaviour_info(:callbacks)
+    assert {:open, 2} in TorrentClient.UdpBehaviour.behaviour_info(:callbacks)
+    assert {:send, 4} in TorrentClient.UdpBehaviour.behaviour_info(:callbacks)
+    assert {:recv, 3} in TorrentClient.UdpBehaviour.behaviour_info(:callbacks)
+    assert {:close, 1} in TorrentClient.UdpBehaviour.behaviour_info(:callbacks)
+    assert {:resolve, 1} in TorrentClient.UdpBehaviour.behaviour_info(:callbacks)
+    assert {:sockname, 1} in TorrentClient.UdpBehaviour.behaviour_info(:callbacks)
+
+    assert TorrentClient.Udp.__info__(:attributes)[:behaviour] == [TorrentClient.UdpBehaviour]
+    assert TorrentClient.UdpMock.__info__(:functions)[:exchange] == 5
   end
 
   test "clock behaviour exposes monotonic_ms/0" do

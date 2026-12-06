@@ -12,10 +12,9 @@ defmodule TorrentClient.Coordinator do
     always arrives first); `:normal` without verification means the peer
     lacks the piece, so it is recorded missing and the piece requeues.
   - Abnormal exits requeue the piece and count against the peer; past the
-    failure budget the peer is skipped. Restarted orphans (the supervisor
-    restarts abnormal exits with the same piece) are terminated on sight,
-    so every live worker is coordinator-assigned — their completion
-    messages still count if they win the race.
+    failure budget the peer is skipped. Workers are temporary, so no
+    orphans ever restart behind the coordinator: every live worker is
+    coordinator-assigned.
   - Endgame (nothing unassigned, pieces still out) duplicates an in-flight
     piece onto an idle peer; the first completion cancels the losers, and
     the losers' `Cancel` messages go out on the wire via kog.4 codec.
@@ -181,7 +180,12 @@ defmodule TorrentClient.Coordinator do
       stall_count: 0
     }
 
-    reap_orphans(state)
+    # A crashed predecessor strands workers under the sibling supervisor
+    # (temporary children are never restarted, but neither are they
+    # reaped): terminate everything we did not start before assigning,
+    # so no orphan dials against our assignments. Best-effort: a dead
+    # supervisor just means nothing to sweep.
+    sweep_orphans(state)
     schedule_watchdog(state)
     state = try_assign(state)
 
@@ -207,16 +211,36 @@ defmodule TorrentClient.Coordinator do
     end
   end
 
-  # Crash-path cleanup: terminating the coordinator must not strand live
-  # workers under the sibling supervisor. The next incarnation would reap
-  # them on init, but an explicit sweep here keeps terminal stops quiet
-  # immediately (no orphan restarts against dead seeds). Best-effort: a
-  # dead supervisor simply has nothing to reap.
   @impl true
   def terminate(:normal, _state), do: :ok
 
+  # Abnormal exit strands live workers under the sibling supervisor with
+  # a dead report_to: stop what we started (best-effort) so the next
+  # incarnation's sweep has less to reap. Normal stops keep their hands
+  # off — losers need their Cancel on the wire.
   def terminate(_reason, state) do
-    reap_orphans(state)
+    for pid <- Map.keys(state.workers) do
+      stop_worker(state, pid)
+    end
+
+    :ok
+  end
+
+  # Best-effort orphan sweep for coordinator (re)starts: with temporary
+  # children the supervisor never restarts, so anything alive under the
+  # sibling supervisor is a stranger's — including when terminate/2
+  # could not run. Never raises: a dead supervisor just means nothing
+  # to sweep.
+  defp sweep_orphans(state) do
+    try do
+      for {_, pid, _, _} <- DynamicSupervisor.which_children(state.sup),
+          is_pid(pid) do
+        DynamicSupervisor.terminate_child(state.sup, pid)
+      end
+    catch
+      _, _ -> :ok
+    end
+
     :ok
   end
 
@@ -270,6 +294,7 @@ defmodule TorrentClient.Coordinator do
       end
 
     state = note_progress(state)
+    notify_progress(state)
     cancel_duplicates(state, index)
     finish_or_assign(state)
   end
@@ -303,7 +328,6 @@ defmodule TorrentClient.Coordinator do
             fail_assignment(state, peer, index, reason, assigned_at)
           end
 
-        reap_orphans(state)
         finish_or_exhaust(state)
     end
   end
@@ -356,7 +380,15 @@ defmodule TorrentClient.Coordinator do
         Logger.debug("swarm refill: #{length(peers)} fresh peers")
         known = MapSet.new(state.peers, &peer_key/1)
         fresh = Enum.reject(peers, &(peer_key(&1) in known))
-        state = %{state | peers: state.peers ++ fresh}
+
+        # A refill is a full announce round (tens of seconds): stamp
+        # progress so the already-queued watchdog measures the fresh
+        # workers, not the pre-refill deadline.
+        state = %{
+          state
+          | peers: state.peers ++ fresh,
+            download: DownloadState.note_progress(state.download, state.clock.monotonic_ms())
+        }
 
         if swarm_exhausted?(state),
           do: give_up(state, :swarm_exhausted),
@@ -387,6 +419,12 @@ defmodule TorrentClient.Coordinator do
   defp report(state, reason) do
     progress = %{verified: MapSet.size(state.download.verified), total: state.total}
     if state.report_to, do: send(state.report_to, {reason, state.info_hash, progress})
+  end
+
+  # Live download progress: the session sees verified/total while downloading.
+  defp notify_progress(state) do
+    progress = %{verified: MapSet.size(state.download.verified), total: state.total}
+    if state.report_to, do: send(state.report_to, {:piece_progress, state.info_hash, progress})
   end
 
   defp finish(state) do
@@ -423,54 +461,33 @@ defmodule TorrentClient.Coordinator do
     end
   end
 
+  # Piece sources (peers, webseeds, DHT peers alike) route through one
+  # selection seam: availability snapshots in, best assignment out.
   defp next_assignment(state) do
     idle = idle_peers(state)
-    pick(state, idle, rarity_counts(state, idle), [])
-  end
 
-  defp pick(state, idle, counts, excluded) do
-    case DownloadState.assign(state.download, counts) do
-      {:ok, index, download} ->
-        cond do
-          index in excluded ->
-            :none
+    peers =
+      for peer <- idle do
+        key = peer_key(peer)
 
-          peer = find_holder(idle, index, state) ->
-            {:ok, peer, index, download}
-
-          true ->
-            pick(state, idle, Map.put(counts, index, 0), [index | excluded])
-        end
-
-      {:error, _} ->
-        webseed_fallback(state)
-    end
-  end
-
-  # No peer-held piece is assignable (empty or exhausted swarm): offer
-  # the lowest still-needed piece to webseed. Peers always win above,
-  # so this only fires as a last resort; a lone `1` count marks the
-  # piece in flight through the shared assign path.
-  defp webseed_fallback(state) do
-    if state.webseed_urls == [] do
-      :none
-    else
-      needed =
-        state.download |> DownloadState.needed() |> MapSet.to_list() |> Enum.sort()
-
-      case Enum.find(needed, &webseed_eligible?(state, &1)) do
-        nil ->
-          :none
-
-        index ->
-          {:ok, _index, download} = DownloadState.assign(state.download, %{index => 1})
-          {:ok, {:webseed, index}, index, download}
+        %{
+          peer: peer,
+          held: Map.get(state.availability, key),
+          missing: Map.get(state.missing, key, MapSet.new()),
+          failures: Map.get(state.failures, key, 0)
+        }
       end
-    end
-  end
 
-  defp webseed_eligible?(state, index) do
-    not MapSet.member?(state.skipped, {:webseed, index})
+    webseed = %{
+      available: state.webseed_urls != [],
+      skipped: for({:webseed, index} <- state.skipped, into: MapSet.new(), do: index)
+    }
+
+    case TorrentClient.PeerSource.select(state.download, peers, webseed) do
+      {:peer, peer, index, download} -> {:ok, peer, index, download}
+      {:webseed, index, download} -> {:ok, {:webseed, index}, index, download}
+      :none -> :none
+    end
   end
 
   defp idle_peers(state) do
@@ -483,47 +500,6 @@ defmodule TorrentClient.Coordinator do
     Enum.reject(state.peers, fn peer ->
       MapSet.member?(busy, peer_key(peer)) or MapSet.member?(state.skipped, peer_key(peer))
     end)
-  end
-
-  # Eligible holders among idle peers: not known-missing, and either
-  # reported holding the piece or not yet reported (optimistic).
-  defp rarity_counts(state, idle) do
-    for index <- DownloadState.needed(state.download), into: %{} do
-      {index, Enum.count(idle, &eligible?(&1, index, state))}
-    end
-  end
-
-  defp eligible?(peer, index, state) do
-    key = peer_key(peer)
-
-    not MapSet.member?(Map.get(state.missing, key, MapSet.new()), index) and
-      (not Map.has_key?(state.availability, key) or
-         MapSet.member?(state.availability[key], index)) and
-      not demoted?(state, key, index)
-  end
-
-  # A peer that already failed without ever reporting a byte spent its
-  # optimistic chance: while a webseed can serve this piece, the worker
-  # slot goes to the source that moves. Reported holders keep priority;
-  # without webseeds, or once the webseed is skipped for this piece, the
-  # peer is eligible again.
-  defp demoted?(state, key, index) do
-    Map.get(state.failures, key, 0) >= 1 and not Map.has_key?(state.availability, key) and
-      webseed_viable?(state, index)
-  end
-
-  defp webseed_viable?(state, index) do
-    state.webseed_urls != [] and not MapSet.member?(state.skipped, {:webseed, index})
-  end
-
-  # Prefer reported holders over optimistic unknowns; both peer-ordered.
-  defp find_holder(idle, index, state) do
-    {reported, unreported} =
-      idle
-      |> Enum.filter(&eligible?(&1, index, state))
-      |> Enum.split_with(&Map.has_key?(state.availability, peer_key(&1)))
-
-    List.first(reported ++ unreported)
   end
 
   defp start_worker(state, {:webseed, _} = peer, index) do
@@ -775,7 +751,6 @@ defmodule TorrentClient.Coordinator do
       # worker up front: otherwise they keep running (and restarting
       # against the dead report_to) with no coordinator left.
       for pid <- Map.keys(state.workers), do: stop_worker(state, pid)
-      reap_orphans(%{state | workers: %{}})
 
       report(state, :download_stalled)
 
@@ -819,29 +794,6 @@ defmodule TorrentClient.Coordinator do
       DynamicSupervisor.terminate_child(state.sup, pid)
     catch
       _, _ -> {:error, :noproc}
-    end
-
-    :ok
-  end
-
-  # -- orphans ---------------------------------------------------------------------
-
-  # The peer supervisor restarts abnormal exits with the same piece; those
-  # restarts are invisible to the coordinator, so terminate any child it
-  # did not start. Their completion messages still count if they win the
-  # race. Never raises: a dead supervisor just means nothing to reap.
-  defp reap_orphans(state) do
-    known = MapSet.new(Map.keys(state.workers))
-
-    try do
-      for {_, pid, _, _} <- DynamicSupervisor.which_children(state.sup),
-          is_pid(pid),
-          not MapSet.member?(known, pid) do
-        DynamicSupervisor.terminate_child(state.sup, pid)
-      end
-    catch
-      # A dead supervisor exits the call; a malformed one should crash.
-      _, _ -> :ok
     end
 
     :ok

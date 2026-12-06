@@ -1,5 +1,6 @@
 defmodule TrackerTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   import Mox
 
@@ -33,6 +34,66 @@ defmodule TrackerTest do
   test "returns mock client when in test env" do
     assert Application.get_env(:torrent_client, :requests_impl) ==
              TorrentClient.Requests.RequestsMock
+  end
+
+  # Path-embedded secrets are a known limit: some trackers put the key
+  # in the path, and redacting the path would destroy the routing info
+  # the log line exists to carry. Only userinfo and query are secrets.
+  property "sanitize_url never leaks userinfo or query secrets" do
+    check all(
+            user <- string(:alphanumeric, min_length: 1, max_length: 12),
+            pass <- string(:alphanumeric, min_length: 8, max_length: 16),
+            secret <- string(:alphanumeric, min_length: 16, max_length: 32),
+            scheme <- member_of(["http", "udp"]),
+            port <- integer(1..65_535)
+          ) do
+      url = "#{scheme}://#{user}:#{pass}@tracker.example:#{port}/announce?passkey=#{secret}"
+      out = Tracker.sanitize_url(url)
+
+      assert %URI{userinfo: nil, query: nil, host: "tracker.example"} = URI.parse(out)
+      refute String.contains?(out, secret)
+      refute String.contains?(out, pass)
+    end
+  end
+
+  # Bento only encodes ints, binaries, lists, and string-keyed dicts,
+  # so every generated term round-trips; parse must still never raise.
+  defp hostile_scalar do
+    one_of([integer(), binary(), integer(-10..300)])
+  end
+
+  defp hostile_payload do
+    one_of([
+      hostile_scalar(),
+      list_of(hostile_scalar(), max_length: 3),
+      map_of(string(:alphanumeric, min_length: 1, max_length: 8), hostile_scalar(), max_length: 3)
+    ])
+  end
+
+  defp assert_tagged(result) do
+    assert match?({:ok, _}, result) or match?({:error, _}, result)
+  end
+
+  property "hostile tracker bodies never raise and stay tagged" do
+    check all(body <- binary()) do
+      assert_tagged(Tracker.parse_peer_response(body))
+    end
+  end
+
+  property "hostile tracker payloads fail closed" do
+    check all(payload <- hostile_payload()) do
+      assert_tagged(payload |> Bento.encode!() |> Tracker.parse_peer_response())
+    end
+  end
+
+  test "sanitize_url redacts credentials but keeps routing info" do
+    assert Tracker.sanitize_url("http://user:pass@tracker.example:8080/announce?passkey=SECRET") ==
+             "http://tracker.example:8080/announce"
+
+    assert Tracker.sanitize_url("udp://tracker.example:1337/announce") ==
+             "udp://tracker.example:1337/announce"
+
+    assert Tracker.sanitize_url(300) == "300"
   end
 
   @tag torrent_file: TestHelpers.multi_file_torrent()

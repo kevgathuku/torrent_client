@@ -13,6 +13,10 @@ defmodule Mix.Tasks.Torrent do
       mix torrent forget ID_OR_PATH
       mix torrent remove ID_OR_PATH [--yes] [--dry-run]
 
+  `--timeout` bounds one tracker round (default 35 000 ms: slow public
+  UDP trackers need two long round trips); the DHT lookup runs alongside
+  on its own budget.
+
   Prepend `--log-level <debug|info|warning|error>` (or `--log-level=<lvl>`)
   to any command to set the console log level; it defaults to `info`.
   The file log always records debug-and-up regardless of the flag, e.g.
@@ -115,7 +119,7 @@ defmodule Mix.Tasks.Torrent do
     ensure_session()
 
     add_opts =
-      [base_dir: opts[:dir], announce_timeout: opts[:timeout] || 10_000]
+      [base_dir: opts[:dir], announce_timeout: opts[:timeout] || 35_000]
       |> Enum.reject(fn {_k, v} -> is_nil(v) end)
 
     id =
@@ -141,9 +145,7 @@ defmodule Mix.Tasks.Torrent do
           Session.status()
 
         [want | _] ->
-          Enum.filter(Session.status(), fn entry ->
-            entry.id == want or entry.path == want or String.starts_with?(entry.id, want)
-          end)
+          filter_status(Session.status(), want)
       end
 
     Enum.each(entries, fn entry ->
@@ -152,6 +154,24 @@ defmodule Mix.Tasks.Torrent do
       )
     end)
   end
+
+  # Status uses the same addressing as pause/resume/forget.
+  # Ambiguous prefixes show nothing.
+  @doc false
+  def filter_status(entries, want) when is_binary(want) do
+    case Enum.filter(entries, &String.starts_with?(&1.id, want)) do
+      [one] ->
+        [one]
+
+      _ ->
+        case Enum.filter(entries, &(&1.path == want)) do
+          [one] -> [one]
+          _ -> []
+        end
+    end
+  end
+
+  def filter_status(_entries, _want), do: []
 
   # Resume restarts a known entry; for a torrent the session never saw
   # (fresh node after a kill, or a forgotten entry) it degrades to
@@ -225,6 +245,9 @@ defmodule Mix.Tasks.Torrent do
     end
   end
 
+  # The dry-run above already succeeded, so this fails only if the entry
+  # vanishes in between (concurrent forget): a TOCTOU guard, unreachable
+  # deterministically without racing the confirmation prompt.
   defp do_remove(id_or_path, id, files) do
     case Session.remove(id_or_path) do
       {:ok, ^id, _} -> Mix.shell().info("removed #{id} (#{length(files)} file(s))")
