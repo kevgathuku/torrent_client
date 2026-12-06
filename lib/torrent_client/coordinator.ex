@@ -187,6 +187,7 @@ defmodule TorrentClient.Coordinator do
       missing: %{},
       failures: %{},
       skipped: MapSet.new(),
+      partial: %{},
       stall_count: 0
     }
 
@@ -347,11 +348,12 @@ defmodule TorrentClient.Coordinator do
     finish_or_assign(state)
   end
 
-  # The abnormal DOWN that follows carries the retry decision; the report
-  # itself is only a heads-up.
-  def handle_info({:piece_timeout, index, _missing}, state) do
+  # The abnormal DOWN that follows carries the retry decision, but the
+  # missing blocks published here feed strict priority: the closest to
+  # done restarts first instead of stranding partial progress.
+  def handle_info({:piece_timeout, index, missing}, state) do
     Logger.debug("Piece #{index} timed out on its worker")
-    {:noreply, state}
+    {:noreply, %{state | partial: Map.put(state.partial, index, missing)}}
   end
 
   # -- worker exits ----------------------------------------------------------
@@ -580,7 +582,7 @@ defmodule TorrentClient.Coordinator do
       skipped: for({:webseed, index} <- state.skipped, into: MapSet.new(), do: index)
     }
 
-    case PieceScheduler.select(state.download, peers, webseed) do
+    case PieceScheduler.select(state.download, peers, webseed, state.partial) do
       {:peer, peer, index, download} -> {:ok, peer, index, download}
       {:webseed, index, download} -> {:ok, {:webseed, index}, index, download}
       :none -> :none
@@ -685,7 +687,8 @@ defmodule TorrentClient.Coordinator do
   defp verified?(state, index), do: MapSet.member?(state.download.verified, index)
 
   defp complete_piece(state, index) do
-    state = %{state | download: DownloadState.complete(state.download, index)}
+    partial = Map.delete(state.partial, index)
+    state = %{state | download: DownloadState.complete(state.download, index), partial: partial}
     save_resume(state)
     state
   end
@@ -735,13 +738,9 @@ defmodule TorrentClient.Coordinator do
     # verified exits never reach here (the caller forgets them above),
     # so this always records missing and requeues.
     emit_failed(state, peer, index, :normal, assigned_at)
-    state = %{state | download: DownloadState.requeue(state.download, index)}
-
-    %{
-      state
-      | missing:
-          Map.update(state.missing, peer_key(peer), MapSet.new([index]), &MapSet.put(&1, index))
-    }
+    download = DownloadState.requeue(state.download, index)
+    missing = record_missing(state.missing, peer, index)
+    %{state | download: download, missing: missing}
   end
 
   defp fail_assignment(state, peer, index, reason, assigned_at) do

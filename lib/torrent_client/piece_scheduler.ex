@@ -1,13 +1,13 @@
 defmodule TorrentClient.PieceScheduler do
   @moduledoc """
-  Pure piece selection across peers and webseeds: strict connection
-  affinity first (a connected holder wins — no new handshake), then
-  rarest-first, then endgame duplication, with webseed as last resort.
-  Reported holders beat optimistic unknowns within each connection
-  class, ties go to caller order then lowest index.
-
-  `PeerSource.select/3` delegates here with every peer unconnected, so
-  the legacy seam keeps its exact behavior.
+  Pure piece selection across peers and webseeds: strict partial-progress
+  first (a started piece with known-remaining blocks beats unstarted
+  work, fewest remaining first), then rarest-first, then endgame
+  duplication, with webseed as last resort. Within a stage a connected
+  holder wins (no new handshake), reported holders beat optimistic
+  unknowns, ties go to caller order then lowest index. This supersedes
+  the legacy rarest-first seam: unconnected inputs with no partial
+  progress behave exactly as it did.
   """
 
   @type peer_info :: %{
@@ -25,11 +25,13 @@ defmodule TorrentClient.PieceScheduler do
   download plan alongside the assignment so the in-flight mark lands
   exactly once, for peers and webseeds alike.
   """
-  @spec select(DownloadState.t(), [peer_info()], webseed()) ::
+  @type partial :: %{optional(non_neg_integer()) => [term()]}
+
+  @spec select(DownloadState.t(), [peer_info()], webseed(), partial()) ::
           {:peer, term(), non_neg_integer(), DownloadState.t()}
           | {:webseed, non_neg_integer(), DownloadState.t()}
           | :none
-  def select(download, peers, webseed) do
+  def select(download, peers, webseed, partial \\ %{}) do
     outstanding = DownloadState.outstanding(download)
 
     tallies =
@@ -38,21 +40,53 @@ defmodule TorrentClient.PieceScheduler do
       end
 
     counts = Map.new(tallies, fn {index, {count, _}} -> {index, count} end)
-    pick(download, counts, tallies, webseed)
+
+    case strict_index(download, tallies, partial) do
+      nil ->
+        pick(download, counts, tallies, webseed)
+
+      index ->
+        case DownloadState.assign(download, %{index => Map.fetch!(counts, index)}) do
+          {:ok, index, download} -> deliver(download, index, tallies, webseed)
+          {:error, _} -> pick(download, counts, tallies, webseed)
+        end
+    end
+  end
+
+  # Strict priority: a started piece with known-remaining blocks beats
+  # any unstarted piece, fewest remaining first. Timeout reports publish
+  # the missing blocks, so the closest-to-done piece wins instead of
+  # stranding partial progress while rarest-first starts fresh work.
+  defp strict_index(download, tallies, partial) do
+    needed = DownloadState.needed(download)
+
+    candidates =
+      for index <- MapSet.to_list(needed),
+          blocks = Map.get(partial, index),
+          is_list(blocks),
+          {count, peer} = Map.get(tallies, index, {0, nil}),
+          count > 0 and not is_nil(peer),
+          do: {length(blocks), index}
+
+    case candidates do
+      [] -> nil
+      _ -> candidates |> Enum.min() |> elem(1)
+    end
   end
 
   defp pick(download, counts, holders, webseed) do
     case DownloadState.assign(download, counts) do
-      {:ok, index, download} ->
-        case Map.get(holders, index) do
-          {_, peer} when not is_nil(peer) ->
-            {:peer, peer, index, download}
+      {:ok, index, download} -> deliver(download, index, holders, webseed)
+      {:error, _} -> webseed_fallback(download, webseed)
+    end
+  end
 
-          _ ->
-            webseed_fallback(download, webseed)
-        end
+  defp deliver(download, index, holders, webseed) do
+    case Map.get(holders, index) do
+      {_, peer} when not is_nil(peer) ->
+        {:peer, peer, index, download}
 
-      {:error, _} ->
+      _ ->
         webseed_fallback(download, webseed)
     end
   end

@@ -1119,15 +1119,14 @@ defmodule PeerWorkerTest do
     assert_requests([0, 16_384, 32_768, 49_152, 65_536])
     # After the timeout only two go out (5 halved to 2): the worker
     # continues instead of stopping.
+    # Progress batches on the first block and every fourth: receipts 1
+    # and 4 report, the rest stay quiet while the pipeline adapts.
     assert_requests([0, 16_384])
     assert_receive {:block_progress, 0}, 1_000
     assert_requests([32_768])
-    assert_receive {:block_progress, 0}, 1_000
     # Two sustained receipts regrow the depth to 3, so two go out at
     # once again — additive increase paying off mid-piece.
     assert_requests([49_152, 65_536])
-    assert_receive {:block_progress, 0}, 1_000
-    assert_receive {:block_progress, 0}, 1_000
     assert_receive {:block_progress, 0}, 1_000
     assert_receive {:piece_complete, ^pid, 0}, 1_000
     assert Process.alive?(pid)
@@ -1214,7 +1213,8 @@ defmodule PeerWorkerTest do
         )
       )
 
-    assert_receive {:block_progress, 0}, 1_000
+    # Two receipts, one batched report: only the first-block liveness
+    # signal fires below the batch cadence.
     assert_receive {:block_progress, 0}, 1_000
     assert_receive {:piece_timeout, 0, _missing}, 5_000
     assert_receive {:EXIT, ^pid, {:piece_timeout, 0, _}}, 5_000
@@ -1310,11 +1310,14 @@ defmodule PeerWorkerTest do
 
     for _ <- 1..3, do: assert_receive({:sock_sent, _}, 1_000)
     assert_requests(Enum.take(begins, 5))
-    for _ <- 1..5, do: assert_receive({:block_progress, 0}, 1_000)
+    # Batched progress follows the receipt prefixes: reports land on
+    # receipts 1 and 4, then 8, then 12 and 16 — early arrivals just
+    # queue, so the per-phase counts hold however fast the loopback is.
+    for _ <- 1..2, do: assert_receive({:block_progress, 0}, 1_000)
     assert_requests(Enum.slice(begins, 5, 6))
-    for _ <- 1..6, do: assert_receive({:block_progress, 0}, 1_000)
+    assert_receive {:block_progress, 0}, 1_000
     assert_requests(Enum.slice(begins, 11, 7))
-    for _ <- 1..7, do: assert_receive({:block_progress, 0}, 1_000)
+    for _ <- 1..2, do: assert_receive({:block_progress, 0}, 1_000)
     assert_receive {:piece_complete, ^pid, 0}, 1_000
     assert Process.alive?(pid)
     GenServer.stop(pid, :normal)

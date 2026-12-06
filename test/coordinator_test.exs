@@ -923,6 +923,56 @@ defmodule CoordinatorTest do
     assert {:ok, Enum.at(ctx.data, 1)} == Disk.read_piece(ctx.base, ctx.info, 1)
   end
 
+  test "twenty pieces complete with one handshake per peer", ctx do
+    # The ticket's acceptance criterion at coordinator scale: many pieces
+    # flow over steady connections, so each seed accepts exactly once no
+    # matter how many pieces it serves.
+    parent = self()
+    {listen1, port1} = listen!()
+    {listen2, port2} = listen!()
+
+    data = for _ <- 1..20, do: :crypto.strong_rand_bytes(16_384)
+    hashes = Enum.map(data, &:crypto.hash(:sha, &1))
+    info = %{:"piece length" => 16_384, name: "scale.bin", length: 20 * 16_384}
+    base = Path.join(System.tmp_dir!(), "kog9-scale-#{:erlang.unique_integer([:positive])}")
+    File.mkdir_p!(base)
+    on_exit(fn -> File.rm_rf!(base) end)
+    :ok = Disk.init_layout(base, info)
+    info_hash = :crypto.strong_rand_bytes(20)
+    fake_ctx = %{info_hash: info_hash, data: data}
+
+    spawn(fn -> scale_loop(listen1, fake_ctx, parent, port1, 20) end)
+    spawn(fn -> scale_loop(listen2, fake_ctx, parent, port2, 20) end)
+
+    peers = [
+      %Peer{ip_tuple: {127, 0, 0, 1}, port: port1},
+      %Peer{ip_tuple: {127, 0, 0, 1}, port: port2}
+    ]
+
+    start_sup_unlinked(
+      coord_opts(ctx,
+        peers: peers,
+        info: info,
+        info_hash: info_hash,
+        piece_hashes: hashes,
+        base_dir: base
+      )
+    )
+
+    pid = coord_pid(info_hash)
+    ref = Process.monitor(pid)
+
+    assert_receive {:torrent_complete, _}, 30_000
+    assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 15_000
+    assert_receive {:accepted, ^port1}, 5_000
+    assert_receive {:accepted, ^port2}, 5_000
+    refute_received {:accepted, _}
+
+    for {piece, index} <- Enum.with_index(data) do
+      assert {:ok, ^piece} = Disk.read_piece(base, info, index)
+    end
+  end
+
   test "peer lacking a piece is recorded missing and the piece reroutes", ctx do
     parent = self()
     {listen1, port1} = listen!()
@@ -1039,6 +1089,25 @@ defmodule CoordinatorTest do
         end)
 
         gain_peer_loop(listen, ctx, data)
+
+      {:error, _} ->
+        :ok
+    end
+  end
+
+  # accept_count_loop with a caller-sized bitfield: persistence reuses the
+  # single connection, so one accept serves the whole torrent here.
+  defp scale_loop(listen, ctx, parent, port, total) do
+    case :gen_tcp.accept(listen, 15_000) do
+      {:ok, sock} ->
+        send(parent, {:accepted, port})
+
+        spawn(fn ->
+          seed_greet(sock, ctx.info_hash, full_bits(total))
+          serve_all(sock, ctx.data)
+        end)
+
+        scale_loop(listen, ctx, parent, port, total)
 
       {:error, _} ->
         :ok

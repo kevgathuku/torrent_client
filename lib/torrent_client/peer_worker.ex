@@ -50,6 +50,10 @@ defmodule TorrentClient.PeerWorker do
   @handshake_size 68
   @recv_timeout 10_000
   @max_inflight 5
+  # Progress reports batch at this cadence (plus the first block as the
+  # liveness signal): per-block reports would DDoS the coordinator's
+  # mailbox at 16 KiB blocks × dozens of peers.
+  @progress_every 4
   @piece_timeout 30_000
   @first_byte_timeout 5_000
   @max_consecutive_timeouts 3
@@ -93,7 +97,8 @@ defmodule TorrentClient.PeerWorker do
   it also receives `{:piece_complete, pid, index}` after a verified write
   (`pid` is the reporting worker, so the coordinator attributes bytes
   exactly even with endgame duplicates),
-  `{:block_progress, index}` per accepted block, and `{:availability,
+  `{:block_progress, index}` on the first accepted block and every
+  #{@progress_every}th after, and `{:availability,
   worker_pid, set}` whenever the peer's known pieces grow (bitfield or
   `Have`). The coordinator consumes these; the worker never blocks on
   them.
@@ -145,6 +150,7 @@ defmodule TorrentClient.PeerWorker do
       piece_timeout: Keyword.get(opts, :piece_timeout, @piece_timeout),
       first_byte_timeout: Keyword.get(opts, :first_byte_timeout, @first_byte_timeout),
       pipeline: PeerPipeline.init(Keyword.get(opts, :max_inflight, @max_inflight)),
+      progress_since: 0,
       report_to: Keyword.get(opts, :report_to, nil),
       report_ref: monitor_report(Keyword.get(opts, :report_to, nil)),
       idle_timeout: Keyword.get(opts, :idle_timeout, @idle_timeout),
@@ -194,6 +200,7 @@ defmodule TorrentClient.PeerWorker do
             blocks: split_blocks(size),
             inflight: [],
             received: %{},
+            progress_since: 0,
             served_at: now,
             deadline_at: now + state.piece_timeout,
             last_send_at: now,
@@ -782,8 +789,19 @@ defmodule TorrentClient.PeerWorker do
       now = state.clock.monotonic_ms()
 
       pipeline = PeerPipeline.note_received(state.pipeline, state.last_send_at, now)
-      state = %{state | received: Map.put(state.received, begin, block), pipeline: pipeline}
-      report(state, {:block_progress, index})
+      since = state.progress_since + 1
+
+      state = %{
+        state
+        | received: Map.put(state.received, begin, block),
+          pipeline: pipeline,
+          progress_since: since
+      }
+
+      if since == 1 or rem(since, @progress_every) == 0 do
+        report(state, {:block_progress, index})
+      end
+
       serve(%{state | inflight: List.keydelete(state.inflight, begin, 0)})
     else
       Logger.debug(
