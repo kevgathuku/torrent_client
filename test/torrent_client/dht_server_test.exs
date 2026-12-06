@@ -54,9 +54,12 @@ defmodule TorrentClient.DhtServerTest do
   end
 
   # Ask the server as a remote node would, without any socket: drop the
-  # query in its mailbox and wait for the recorded reply.
+  # query in its mailbox, sync the server past it with a port call, then
+  # inspect only datagrams recorded after it. No polling, and an earlier
+  # query's datagram can never match even on a transaction-id collision.
   defp query(server, script, method, args, id \\ :binary.copy(<<"Q">>, 20)) do
     txid = :crypto.strong_rand_bytes(2)
+    before = length(DhtSocketScript.sent(script))
 
     send(
       server,
@@ -64,23 +67,14 @@ defmodule TorrentClient.DhtServerTest do
        Dht.encode_query(txid, method, Map.put(args, "id", id))}
     )
 
-    await_reply(script, txid)
-  end
+    {:ok, _} = DhtServer.port(server)
 
-  defp await_reply(script, txid, deadline \\ nil) do
-    deadline = deadline || System.monotonic_time(:millisecond) + 2_000
-    reply = DhtSocketScript.sent(script) |> Enum.find(&reply_for?(&1, txid))
-
-    cond do
-      reply ->
-        {:ok, reply}
-
-      System.monotonic_time(:millisecond) > deadline ->
-        {:error, :timeout}
-
-      true ->
-        Process.sleep(10)
-        await_reply(script, txid, deadline)
+    case script
+         |> DhtSocketScript.sent()
+         |> Enum.drop(before)
+         |> Enum.find(&reply_for?(&1, txid)) do
+      nil -> {:error, :timeout}
+      {_ip, _port, _packet} = reply -> {:ok, reply}
     end
   end
 
@@ -318,6 +312,27 @@ defmodule TorrentClient.DhtServerTest do
     refute Map.has_key?(last, old_ep)
   end
 
+  test "a lookup rebind keeps a still-shared endpoint's timestamp" do
+    {server, _pid, _script} = start_server()
+    a = :crypto.strong_rand_bytes(20)
+    b = :crypto.strong_rand_bytes(20)
+    ep = {{127, 0, 0, 1}, 9990}
+    new_ep = {{127, 0, 0, 1}, 9989}
+
+    GenServer.cast(
+      server,
+      {:learn, [{:node, a, {127, 0, 0, 1}, 9990}, {:node, b, {127, 0, 0, 1}, 9990}], [],
+       1_000_000}
+    )
+
+    {:ok, _} = DhtServer.port(server)
+    assert %{^ep => _} = :sys.get_state(server).last_seen
+
+    GenServer.cast(server, {:learn, [{:node, a, {127, 0, 0, 1}, 9989}], [], 2_000_000})
+    {:ok, _} = DhtServer.port(server)
+    assert %{^ep => _, ^new_ep => _} = :sys.get_state(server).last_seen
+  end
+
   test "a lookup report of our own id records nothing" do
     {server, _pid, _script} = start_server()
     own = :sys.get_state(server).node_id
@@ -341,6 +356,23 @@ defmodule TorrentClient.DhtServerTest do
     refute Map.has_key?(last, old_ep)
   end
 
+  test "a ping rebind keeps a still-shared endpoint's timestamp" do
+    {server, _pid, script} = start_server()
+    a = :crypto.strong_rand_bytes(20)
+    b = :crypto.strong_rand_bytes(20)
+    ep = {{127, 0, 0, 1}, 9990}
+    new_ep = {{127, 0, 0, 1}, 9989}
+
+    ping_from(script, server, {127, 0, 0, 1}, 9990, a)
+    ping_from(script, server, {127, 0, 0, 1}, 9990, b)
+    assert %{^ep => _} = :sys.get_state(server).last_seen
+
+    # Only a moves away: b still lives at the old endpoint, so its
+    # timestamp must survive for failure-ejection to judge it fairly.
+    ping_from(script, server, {127, 0, 0, 1}, 9989, a)
+    assert %{^ep => _, ^new_ep => _} = :sys.get_state(server).last_seen
+  end
+
   test "a ping with our own id records nothing" do
     {server, _pid, script} = start_server()
     own = :sys.get_state(server).node_id
@@ -350,13 +382,18 @@ defmodule TorrentClient.DhtServerTest do
   end
 
   # A raw inbound ping from an arbitrary endpoint (the query helper
-  # always uses 9999). The port call after the reply syncs past the
-  # server's learn — the reply is recorded before the learn runs.
+  # always uses 9999). The port call syncs past the server's reply
+  # and learn alike; only datagrams recorded after the ping can match.
   defp ping_from(script, server, ip, port, id) do
     txid = :crypto.strong_rand_bytes(2)
+    before = length(DhtSocketScript.sent(script))
     send(server, {:udp, :fake_sock, ip, port, Dht.encode_query(txid, "ping", %{"id" => id})})
-    assert {:ok, _} = await_reply(script, txid)
     {:ok, _} = DhtServer.port(server)
+
+    assert Enum.any?(
+             script |> DhtSocketScript.sent() |> Enum.drop(before),
+             &reply_for?(&1, txid)
+           )
   end
 
   test "supervised shutdown persists learned nodes" do
@@ -384,6 +421,9 @@ defmodule TorrentClient.DhtServerTest do
 
     node = {:node, :crypto.strong_rand_bytes(20), {127, 0, 0, 1}, 9999}
     GenServer.cast(name, {:learn, [node], [], 1_000_000})
+    # Sync past the queued learn before stopping: otherwise the
+    # terminate runs first and there is nothing to persist.
+    {:ok, _} = DhtServer.port(name)
     :ok = Supervisor.stop(sup)
 
     assert %{"nodes" => [%{"port" => 9999}]} =
@@ -404,7 +444,9 @@ defmodule TorrentClient.DhtServerTest do
   end
 
   test "unanswered endpoints are reported for ejection" do
-    {server, _pid, _script} = start_server()
+    # A numeric bootstrap endpoint needs no resolution, so the lookup
+    # really queries it — and reports exactly it when nothing answers.
+    {server, _pid, _script} = start_server(bootstrap_nodes: [{{127, 0, 0, 1}, 9_998}])
 
     task =
       DhtServer.peers_for(server, :crypto.strong_rand_bytes(20),
@@ -413,7 +455,7 @@ defmodule TorrentClient.DhtServerTest do
         clock: ClockMock
       )
 
-    assert {:ok, %{peers: [], failed: _}} = Task.await(task, 5_000)
+    assert {:ok, %{peers: [], failed: [{{127, 0, 0, 1}, 9_998}]}} = Task.await(task, 5_000)
   end
 
   test "learned nodes persist across restarts" do

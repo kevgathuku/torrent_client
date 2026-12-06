@@ -63,6 +63,14 @@ defmodule TorrentClient.DhtTable do
     end)
   end
 
+  @doc "Ids currently stored at `endpoint` (several ids may share one)."
+  @spec ids_at_endpoint(t(), :inet.ip_address(), :inet.port_number()) :: [binary()]
+  def ids_at_endpoint(%__MODULE__{buckets: buckets}, ip, port) do
+    for %{nodes: nodes} <- buckets,
+        {:node, id, ^ip, ^port} <- nodes,
+        do: id
+  end
+
   @doc "Up to `n` known nodes closest to `target`."
   @spec closest(t(), binary(), pos_integer()) :: [node_entry()]
   def closest(%__MODULE__{buckets: buckets}, target, n)

@@ -54,7 +54,10 @@ defmodule TorrentClient.SessionTest do
       max_peers: 2,
       recv_timeout: 2_000,
       piece_timeout: 10_000,
-      watchdog_timeout: 5_000
+      watchdog_timeout: 5_000,
+      # Hermetic: a real DHT node would dial public routers and write
+      # the developer's live routing-table cache from the suite.
+      dht: false
     ]
 
     session = start_supervised!(Supervisor.child_spec({Session, opts}, id: name))
@@ -449,24 +452,62 @@ defmodule TorrentClient.SessionTest do
     sup: sup,
     tmp: tmp
   } do
-    # The initial announce cannot resolve before the 200 ms fan-out
-    # budget, so pausing at 50 ms guarantees it is still in flight;
-    # resume starts a second announce, and the stale landing must not
-    # wipe the newer entry's ref — or the torrent strands :downloading
-    # with no timer and no workers.
-    session = start_session(sup, announce_retry_backoffs: [100])
-    {path, _info, _data} = craft(tmp, "race", 1, "udp://127.0.0.1:9/announce")
+    # Both announces park at their connects: pausing then resuming with
+    # the first still unanswered, and answering it only after the second
+    # parks too, strands the entry on the old code (the stale landing
+    # wipes the replacement ref, leaving :downloading with no timer and
+    # no workers). No sleeps anywhere: every step gates on a message.
+    test = self()
+    session = start_session(sup, announce_retry_backoffs: [], announce_timeout: 30_000)
+    {gate_port, gate} = gate_tracker(test)
+    {path, _info, _data} = craft(tmp, "race", 1, "udp://127.0.0.1:#{gate_port}/announce")
     base = Path.join(tmp, "race")
 
     assert {:ok, id} = Session.add_torrent(path, [base_dir: base], session)
-    Process.sleep(50)
+    raw = Base.decode16!(id)
+    assert_receive {:held, ep1}, 5_000
+
     assert {:ok, ^id} = Session.pause(id, session)
     assert {:ok, ^id} = Session.resume(id, session)
+    %{torrents: %{^raw => %{announce_ref: live}}} = :sys.get_state(session)
+    assert_receive {:held, ep2}, 5_000
 
+    # Release the first announce and wait for its (stale) landing: the
+    # replacement ref must still be present and unchanged afterwards.
+    send(gate, {:release, ep1})
+    assert_receive {:announced, ^ep1}, 5_000
+    await_stale_landed(session, raw)
+    assert %{torrents: %{^raw => %{announce_ref: ^live}}} = :sys.get_state(session)
+
+    # Release the replacement: it lands with no peers and, with no
+    # retries armed, the entry goes terminal instead of stranding.
+    send(gate, {:release, ep2})
+    assert_receive {:announced, ^ep2}, 5_000
     assert %{status: :exhausted} = await_status(session, id, :exhausted, 25_000)
+  end
 
-    raw = Base.decode16!(id)
-    refute Map.has_key?(:sys.get_state(session).torrents[raw], :announce_ref)
+  # The stale landing is processed once only the replacement announce
+  # remains pending; the entry must still name it.
+  defp await_stale_landed(session, raw, deadline \\ nil) do
+    deadline = deadline || System.monotonic_time(:millisecond) + 25_000
+    %{torrents: torrents, pending: pending} = :sys.get_state(session)
+
+    settled? =
+      case Map.fetch(torrents, raw) do
+        {:ok, %{announce_ref: ref}} when is_reference(ref) ->
+          map_size(pending) == 1 and Map.has_key?(pending, ref)
+
+        _ ->
+          # No ref stored: the stale landing wiped the replacement (the
+          # bug) — never settled, so the deadline reports it.
+          false
+      end
+
+    cond do
+      settled? -> :ok
+      System.monotonic_time(:millisecond) > deadline -> raise "stale announce never landed"
+      true -> Process.sleep(20) && await_stale_landed(session, raw, deadline)
+    end
   end
 
   test "a DOWN for an unknown monitor is ignored", %{session: session} do
@@ -1059,6 +1100,59 @@ defmodule TorrentClient.SessionTest do
     port
   end
 
+  # UDP tracker that parks every connect until released by endpoint,
+  # then answers the announce leg with no peers. The two exchange legs
+  # carry different transaction ids, so connects and announces are
+  # keyed by client endpoint instead (each exchange owns its socket).
+  defp gate_tracker(test) do
+    {:ok, sock} = :gen_udp.open(0, [:binary, active: false])
+    {:ok, port} = :inet.port(sock)
+    pid = spawn(fn -> gate_loop(sock, test) end)
+    {port, pid}
+  end
+
+  defp gate_loop(sock, test, conns \\ %{}, released \\ MapSet.new()) do
+    receive do
+      {:release, ep} ->
+        case Map.fetch(conns, ep) do
+          {:ok, {ip, port, xid}} ->
+            :gen_udp.send(sock, ip, port, <<0::32-big, xid::32-big, 0x1234::64-big>>)
+
+          :error ->
+            :ok
+        end
+
+        gate_loop(sock, test, conns, MapSet.put(released, ep))
+    after
+      0 ->
+        case :gen_udp.recv(sock, 0, 100) do
+          {:ok, {ip, port, <<0x41727101980::64-big, 0::32-big, xid::32-big>>}} ->
+            ep = {ip, port}
+            send(test, {:held, ep})
+            gate_loop(sock, test, Map.put(conns, ep, {ip, port, xid}), released)
+
+          {:ok, {ip, port, <<_conn::64-big, 1::32-big, axid::32-big, _rest::binary>>}} ->
+            ep = {ip, port}
+
+            if MapSet.member?(released, ep) do
+              send(test, {:announced, ep})
+
+              :gen_udp.send(
+                sock,
+                ip,
+                port,
+                <<1::32-big, axid::32-big, 0::32-big, 0::32-big, 0::32-big>>
+              )
+            end
+
+            gate_loop(sock, test, conns, released)
+
+          _ ->
+            gate_loop(sock, test, conns, released)
+        end
+    end
+  end
+
   defp track_loop(sock, test) do
     case :gen_udp.recv(sock, 0, 5_000) do
       {:ok, {ip, port, <<0x41727101980::64-big, 0::32-big, xid::32-big>>}} ->
@@ -1113,7 +1207,10 @@ defmodule TorrentClient.SessionTest do
 
     session =
       start_supervised!(
-        Supervisor.child_spec({Session, [name: name, supervisor: sup, max_peers: 2]}, id: name)
+        Supervisor.child_spec(
+          {Session, [name: name, supervisor: sup, max_peers: 2, dht: false]},
+          id: name
+        )
       )
 
     {path, _info, _data} = craft(tmp, "nb", 1, "udp://127.0.0.1:#{hang_port}/announce")

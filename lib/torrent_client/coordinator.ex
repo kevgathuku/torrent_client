@@ -180,6 +180,12 @@ defmodule TorrentClient.Coordinator do
       stall_count: 0
     }
 
+    # A crashed predecessor strands workers under the sibling supervisor
+    # (temporary children are never restarted, but neither are they
+    # reaped): terminate everything we did not start before assigning,
+    # so no orphan dials against our assignments. Best-effort: a dead
+    # supervisor just means nothing to sweep.
+    sweep_orphans(state)
     schedule_watchdog(state)
     state = try_assign(state)
 
@@ -206,7 +212,37 @@ defmodule TorrentClient.Coordinator do
   end
 
   @impl true
-  def terminate(_reason, _state), do: :ok
+  def terminate(:normal, _state), do: :ok
+
+  # Abnormal exit strands live workers under the sibling supervisor with
+  # a dead report_to: stop what we started (best-effort) so the next
+  # incarnation's sweep has less to reap. Normal stops keep their hands
+  # off — losers need their Cancel on the wire.
+  def terminate(_reason, state) do
+    for pid <- Map.keys(state.workers) do
+      stop_worker(state, pid)
+    end
+
+    :ok
+  end
+
+  # Best-effort orphan sweep for coordinator (re)starts: with temporary
+  # children the supervisor never restarts, so anything alive under the
+  # sibling supervisor is a stranger's — including when terminate/2
+  # could not run. Never raises: a dead supervisor just means nothing
+  # to sweep.
+  defp sweep_orphans(state) do
+    try do
+      for {_, pid, _, _} <- DynamicSupervisor.which_children(state.sup),
+          is_pid(pid) do
+        DynamicSupervisor.terminate_child(state.sup, pid)
+      end
+    catch
+      _, _ -> :ok
+    end
+
+    :ok
+  end
 
   # -- worker reports ------------------------------------------------------
 

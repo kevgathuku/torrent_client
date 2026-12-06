@@ -245,18 +245,27 @@ defmodule TorrentClient.DhtServer do
     old = DhtTable.member_endpoint(table, id)
 
     case DhtTable.insert(table, node) do
-      {:ok, table} ->
-        seen =
-          case old do
-            {:ok, oip, oport} -> Map.delete(seen, {oip, oport})
-            :error -> seen
-          end
-
-        {table, Map.put(seen, {ip, port}, now)}
-
-      {:full, table} ->
-        {table, seen}
+      {:ok, table} -> {table, retain_or_drop(seen, table, old, {ip, port}, now)}
+      {:full, table} -> {table, seen}
     end
+  end
+
+  # A rebind displaces the old endpoint — unless another retained
+  # contact still uses it (shared NAT endpoints keep their timestamp
+  # for the contact that stayed, so failures still judge it by a real
+  # sighting).
+  defp retain_or_drop(seen, _table, :error, {ip, port}, now),
+    do: Map.put(seen, {ip, port}, now)
+
+  defp retain_or_drop(seen, table, {:ok, oip, oport}, {ip, port}, now) do
+    seen =
+      if DhtTable.ids_at_endpoint(table, oip, oport) == [] do
+        Map.delete(seen, {oip, oport})
+      else
+        seen
+      end
+
+    Map.put(seen, {ip, port}, now)
   end
 
   # Throttled writes: a lookup can learn dozens of nodes at once.
