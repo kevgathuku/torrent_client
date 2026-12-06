@@ -152,17 +152,23 @@ defmodule TorrentClient.DhtLookup do
   end
 
   defp collect(sock, pending, cands, peers, learned, deadline) do
-    wait = max(deadline - System.monotonic_time(:millisecond), 0)
+    # A queued packet with an expired deadline must not buy another
+    # round: chatter past the deadline would otherwise spin forever.
+    if System.monotonic_time(:millisecond) >= deadline do
+      {cands, peers, learned, pending}
+    else
+      wait = max(deadline - System.monotonic_time(:millisecond), 0)
 
-    case :gen_udp.recv(sock, 0, wait) do
-      {:ok, {ip, port, packet}} ->
-        {pending, cands, peers, learned} =
-          handle_packet(packet, {ip, port}, pending, cands, peers, learned)
+      case :gen_udp.recv(sock, 0, wait) do
+        {:ok, {ip, port, packet}} ->
+          {pending, cands, peers, learned} =
+            handle_packet(packet, {ip, port}, pending, cands, peers, learned)
 
-        collect(sock, pending, cands, peers, learned, deadline)
+          collect(sock, pending, cands, peers, learned, deadline)
 
-      {:error, _} ->
-        {cands, peers, learned, pending}
+        {:error, _} ->
+          {cands, peers, learned, pending}
+      end
     end
   end
 
