@@ -583,7 +583,13 @@ defmodule TorrentClient.SessionTest do
       start_supervised!(
         Supervisor.child_spec(
           {Session,
-           [name: name, supervisor: sup, max_peers: 2, announce_retry_backoffs: [100, 100]]},
+           [
+             name: name,
+             supervisor: sup,
+             max_peers: 2,
+             announce_retry_backoffs: [100, 100],
+             dht: false
+           ]},
           id: name
         )
       )
