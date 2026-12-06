@@ -188,10 +188,11 @@ defmodule PeerWorkerTest do
   end
 
   # The worker's BEP-10 handshake follows Unchoke to every supporting
-  # peer; scripts asserting exact wire order consume it here.
+  # peer; scripts asserting exact wire order consume it here. Decoded
+  # strictly: the codec's lenient fallback must not bless our own bytes.
   defp expect_ext_hs(sock) do
     {:ok, %PeerMessage.Extended{ext_id: 0, payload: ours}, <<>>} = recv_frame(sock)
-    {:ok, _} = TorrentClient.Extension.decode_handshake(ours)
+    {:ok, %{"m" => %{}}} = Bento.decode(ours)
     :ok
   end
 
@@ -422,16 +423,17 @@ defmodule PeerWorkerTest do
     assert {:ok, ctx.data} == Disk.read_piece(ctx.base, ctx.info, 0)
   end
 
-  test "unknown extension ids are ignored, the download survives", ctx do
+  test "unknown extension ids are ignored and zero disables, the download survives", ctx do
     info_hash = :crypto.strong_rand_bytes(20)
     parent = self()
     {listen, port} = listen!()
 
     spawn(fn ->
-      sock = listen |> accept_handshake(info_hash) |> greet(info_hash)
+      sock = listen |> accept_handshake(info_hash) |> greet(info_hash, %{"ut_pex" => 2})
       send_message(sock, %Unchoke{})
       send_message(sock, %PeerMessage.Extended{ext_id: 7, payload: "junk"})
-      # A repeat handshake merges additively and drops zeroed ids.
+      # A repeat handshake merges additively: ut_pex advertised as 2
+      # then disabled with 0 vanishes, ut_metadata sticks.
       {:ok, payload} =
         TorrentClient.Extension.encode_handshake(%{"ut_pex" => 0, "ut_metadata" => 3})
 

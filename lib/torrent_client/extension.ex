@@ -24,10 +24,11 @@ defmodule TorrentClient.Extension do
   end
 
   @doc """
-  Extracts the peer's extension map. Anything unparseable or
-  malformed yields no extensions — the data path never depends on it.
+  Extracts the peer's extension map. Zero ids are retained as disable
+  markers for the worker's merge; anything unparseable or malformed
+  yields no extensions — the data path never depends on it.
   """
-  @spec decode_handshake(binary()) :: {:ok, %{String.t() => pos_integer()}} | {:error, term()}
+  @spec decode_handshake(binary()) :: {:ok, %{String.t() => 0..255}} | {:error, term()}
   def decode_handshake(payload) when is_binary(payload) do
     case Bento.decode(payload) do
       {:ok, %{"m" => m}} when is_map(m) -> {:ok, enabled(m)}
@@ -38,7 +39,8 @@ defmodule TorrentClient.Extension do
 
   def decode_handshake(_payload), do: {:error, :bad_ext_handshake}
 
+  # Extension ids ride one byte; zeros disable at merge time.
   defp enabled(m) do
-    Map.take(m, for({k, v} <- m, is_binary(k) and is_integer(v) and v > 0, do: k))
+    Map.take(m, for({k, v} <- m, is_binary(k) and is_integer(v) and v in 0..255, do: k))
   end
 end

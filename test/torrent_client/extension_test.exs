@@ -26,9 +26,14 @@ defmodule TorrentClient.ExtensionTest do
     assert Extension.decode_handshake(Bento.encode!(%{"p" => 6881})) == {:ok, %{}}
   end
 
-  test "zero ids decode as disabled" do
+  test "zero ids decode as disable markers for the merge" do
     payload = Bento.encode!(%{"m" => %{"ut_pex" => 0, "ut_metadata" => 1}})
-    assert Extension.decode_handshake(payload) == {:ok, %{"ut_metadata" => 1}}
+    assert Extension.decode_handshake(payload) == {:ok, %{"ut_pex" => 0, "ut_metadata" => 1}}
+  end
+
+  test "out-of-range ids are dropped, valid ones kept" do
+    payload = Bento.encode!(%{"m" => %{"ok" => 3, "big" => 256, "neg" => -1}})
+    assert Extension.decode_handshake(payload) == {:ok, %{"ok" => 3}}
   end
 
   test "garbage entries are dropped, valid ones kept" do
