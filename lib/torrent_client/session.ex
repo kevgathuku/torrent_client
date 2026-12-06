@@ -587,6 +587,7 @@ defmodule TorrentClient.Session do
         retries_left: length(state.announce_retry_backoffs),
         retry_gen: 0,
         incarnation: make_ref(),
+        private: raw_info["private"] == 1,
         total: length(hashes)
       }
 
@@ -895,8 +896,11 @@ defmodule TorrentClient.Session do
 
   # DHT peers ride the same announce path as tracker peers: plain
   # `%Peer{}`s needing no coordinator branch. Disabled or dead DHT
-  # reads as no peers, never an error.
+  # reads as no peers, never an error. Private torrents stay
+  # tracker-only per BEP-27: their info-hash never touches the DHT.
   defp dht_peers(%{dht: nil}, _entry), do: []
+
+  defp dht_peers(_state, %{private: true}), do: []
 
   defp dht_peers(state, entry) do
     task =

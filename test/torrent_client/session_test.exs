@@ -20,6 +20,8 @@ defmodule TorrentClient.SessionTest do
       craft: 3,
       craft: 4,
       craft: 5,
+      craft_private: 3,
+      craft_private: 4,
       seed_for: 2,
       blackhole: 0,
       await_status: 3,
@@ -1054,6 +1056,16 @@ defmodule TorrentClient.SessionTest do
 
     session = start_session(sup, dht: true, dht_name: name, dht_bootstrap_nodes: [])
     assert :sys.get_state(session).dht == name
+  end
+
+  test "a private torrent carries its flag into the session entry", %{sup: sup, tmp: tmp} do
+    session = start_session(sup)
+    {path, _info, _data} = craft_private(tmp, "pfl", 1)
+    base = Path.join(tmp, "pfl")
+
+    assert {:ok, id} = Session.add_torrent(path, [base_dir: base], session)
+    raw = Base.decode16!(id)
+    assert %{torrents: %{^raw => %{private: true}}} = :sys.get_state(session)
   end
 
   # The retry is armed once the entry carries the next generation:
