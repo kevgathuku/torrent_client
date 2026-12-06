@@ -55,6 +55,8 @@ defmodule TorrentClient.PeerWorker do
   # mailbox at 16 KiB blocks × dozens of peers.
   @progress_every 4
   @progress_gap_ms 1_000
+  # Piece wire overhead: id + index + begin (length prefix excluded).
+  @piece_msg_overhead 9
   @piece_timeout 30_000
   @first_byte_timeout 5_000
   @max_consecutive_timeouts 3
@@ -154,6 +156,7 @@ defmodule TorrentClient.PeerWorker do
       pipeline: PeerPipeline.init(Keyword.get(opts, :max_inflight, @max_inflight)),
       progress_since: 0,
       last_progress_at: 0,
+      finished: [],
       report_to: Keyword.get(opts, :report_to, nil),
       report_ref: monitor_report(Keyword.get(opts, :report_to, nil)),
       idle_timeout: Keyword.get(opts, :idle_timeout, @idle_timeout),
@@ -305,7 +308,14 @@ defmodule TorrentClient.PeerWorker do
         consume_idle(%{state | idle_buf: rest})
 
       byte_size(buf) < 4 + frame_len ->
-        {:continue, state}
+        # A declared length beyond anything this torrent can carry is a
+        # memory-exhaustion probe: drop the connection instead of
+        # retaining the dribble.
+        if frame_len > max_frame_len(state) do
+          {:stop, :oversize_frame, state}
+        else
+          {:continue, state}
+        end
 
       true ->
         {frame, rest} = :erlang.split_binary(buf, 4 + frame_len)
@@ -633,11 +643,11 @@ defmodule TorrentClient.PeerWorker do
   # messages while idle so Haves never go stale. The poll re-arms
   # itself; the deadline closes connections the swarm abandoned.
   # Stale answers from timed-out requests stay remembered for the last
-  # two finished pieces: anything older can never arrive this late on
-  # an ordered stream without an out-of-order peer, so it would leak
-  # one entry per timed-out block. Anything older still fails closed.
+  # two finished pieces in completion order: rarest-first rarely
+  # finishes sequentially, so index arithmetic would drop a still-
+  # expected key. Anything older fails closed.
   defp become_idle(state) do
-    finished = state.piece_index
+    finished = [state.piece_index | state.finished] |> Enum.take(2)
 
     state = %{
       state
@@ -649,10 +659,8 @@ defmodule TorrentClient.PeerWorker do
         deadline_at: nil,
         idle_since: state.clock.monotonic_ms(),
         idle_gen: state.idle_gen + 1,
-        stale:
-          MapSet.filter(state.stale, fn {index, _begin, _length} ->
-            index == finished or index == finished - 1
-          end)
+        finished: finished,
+        stale: MapSet.filter(state.stale, fn {index, _begin, _length} -> index in finished end)
     }
 
     {:noreply, schedule_idle_poll(state)}
@@ -738,6 +746,9 @@ defmodule TorrentClient.PeerWorker do
     case recv_message(state) do
       {:ok, message, state} ->
         dispatch(state, message)
+
+      {:error, :mid_frame_timeout} ->
+        give_up(state)
 
       {:error, :peer_timeout} ->
         cond do
@@ -934,14 +945,41 @@ defmodule TorrentClient.PeerWorker do
   end
 
   # Exact framing: payload holds precisely one message, so the decoded
-  # rest is always empty and any error is fail-closed.
+  # rest is always empty and any error is fail-closed. A declared length
+  # beyond anything this torrent can carry stops before buffering.
   defp recv_payload(state, length) do
-    with {:ok, payload, state} <- recv_exact(state, length, recv_budget(state)),
-         {:ok, message, _rest} <- PeerMessage.decode(<<length::32-big, payload::binary>>) do
-      {:ok, message, state}
+    if length > max_frame_len(state) do
+      {:error, :oversize_frame}
     else
-      {:error, reason} -> {:error, reason}
+      with {:ok, payload, state} <- recv_exact(state, length, recv_budget(state)),
+           {:ok, message, _rest} <- PeerMessage.decode(<<length::32-big, payload::binary>>) do
+        {:ok, message, state}
+      else
+        # A timeout here consumed the header but not the payload: the
+        # stream is desynchronized, so retrying the frame would misparse
+        # payload bytes as a header. Fail the piece fast and let a fresh
+        # connection retry instead of spinning on a dead stream.
+        {:error, :peer_timeout} -> {:error, :mid_frame_timeout}
+        {:error, reason} -> {:error, reason}
+      end
     end
+  end
+
+  # Largest frame this torrent can legitimately carry, length prefix
+  # excluded: a full-block Piece, or the whole bitfield.
+  defp max_frame_len(state) do
+    pieces =
+      case Torrent.layout(state.info) do
+        {:ok, entries} ->
+          total = Enum.reduce(entries, 0, &(&1.length + &2))
+          plen = Map.get(state.info, :"piece length", @block_size)
+          div(total + plen - 1, plen)
+
+        {:error, _} ->
+          0
+      end
+
+    max(@piece_msg_overhead + @block_size, 1 + div(pieces + 7, 8))
   end
 
   # Buffered idle bytes are plaintext already (decrypted on poll); fresh

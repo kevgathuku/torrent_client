@@ -71,7 +71,9 @@ defmodule TorrentClient.Coordinator do
   to webseed — one optimistic dial each, then the working source wins),
   `:webseed_http` (default `TorrentClient.WebseedHttpClient`),
   `:max_peers`
-  (default #{@default_max_peers}), `:max_inflight`, `:watchdog_timeout`
+  (default #{@default_max_peers} caps concurrent assignments — idle
+  connections held for reuse past their piece don't count, so open
+  sockets can briefly exceed it until `:idle_timeout`), `:max_inflight`, `:watchdog_timeout`
   ms, `:max_stalls`, `:max_peer_failures`, `:recv_timeout`/
   `:piece_timeout` ms and `:idle_timeout` ms passed to workers,
   `:encryption` (`:plaintext`,
@@ -740,17 +742,18 @@ defmodule TorrentClient.Coordinator do
   defp fail_assignment(state, peer, index, :normal, assigned_at) do
     # A :normal exit for an unverified piece means the peer lacks it:
     # verified exits never reach here (the caller forgets them above),
-    # so this always records missing and requeues.
+    # so this always records missing and requeues unless an endgame
+    # duplicate still holds the piece.
     emit_failed(state, peer, index, :normal, assigned_at)
-    download = DownloadState.requeue(state.download, index)
     missing = record_missing(state.missing, peer, index)
-    %{state | download: download, missing: missing}
+    %{state | missing: missing} |> release_unacked(index)
   end
 
   defp fail_assignment(state, peer, index, reason, assigned_at) do
     emit_failed(state, peer, index, reason, assigned_at)
     failures = Map.update(state.failures, peer_key(peer), 1, &(&1 + 1))
-    state = %{state | failures: failures, download: DownloadState.requeue(state.download, index)}
+    state = %{state | failures: failures}
+    state = release_unacked(state, index)
 
     if Map.fetch!(failures, peer_key(peer)) >= state.max_peer_failures do
       Logger.warning("Skipping peer #{inspect(peer_key(peer))} after repeated failures")

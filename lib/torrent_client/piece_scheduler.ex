@@ -2,9 +2,12 @@ defmodule TorrentClient.PieceScheduler do
   @moduledoc """
   Pure piece selection across peers and webseeds: strict partial-progress
   first (a started piece with known-remaining blocks beats unstarted
-  work, fewest remaining first), then rarest-first, then endgame
-  duplication, with webseed as last resort. Within a stage a connected
-  holder wins (no new handshake), reported holders beat optimistic
+  work, fewest remaining first — timeout retries re-fetch from scratch,
+  so they rank first for prompt retry rather than retained progress),
+  then rarest-first, then endgame duplication, with webseed as last
+  resort. Rarity still rules within a stage: a strictly rarer piece beats
+  every connected holder, and affinity breaks ties among equally rare
+  pieces only (no new handshake). Reported holders beat optimistic
   unknowns, ties go to caller order then lowest index. This supersedes
   the legacy rarest-first seam: unconnected inputs with no partial
   progress behave exactly as it did.
@@ -105,8 +108,15 @@ defmodule TorrentClient.PieceScheduler do
       |> Enum.filter(&(Map.get(counts, &1, 0) > 0))
       |> then(fn assignable ->
         case Enum.map(assignable, &Map.get(counts, &1)) do
-          [] -> []
-          present -> Enum.filter(assignable, &(Map.get(counts, &1) == Enum.min(present)))
+          [] ->
+            []
+
+          present ->
+            # One minimum per selection, not per candidate: the old
+            # inline Enum.min/1 re-scanned the whole tally list for
+            # every candidate (quadratic in needed pieces).
+            rarest = Enum.min(present)
+            Enum.filter(assignable, &(Map.get(counts, &1) == rarest))
         end
       end)
 

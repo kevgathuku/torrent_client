@@ -986,11 +986,14 @@ defmodule CoordinatorTest do
     peers = [%Peer{ip_tuple: {127, 0, 0, 1}, port: port}]
     [peer] = peers
 
+    # A generous setup budget makes suspension deterministic: even a
+    # badly delayed test suspends before the retry loop can spend it.
+    # The replace_state below then installs the real budget of 5.
     start_sup_unlinked(
       coord_opts(ctx,
         peers: peers,
         verified: [0],
-        max_peer_failures: 5,
+        max_peer_failures: 50,
         watchdog_timeout: 60_000
       )
     )
@@ -1022,7 +1025,7 @@ defmodule CoordinatorTest do
         assigned_at: state.clock.monotonic_ms()
       }
 
-      %{state | workers: %{victim => entry}, failures: %{}}
+      %{state | workers: %{victim => entry}, failures: %{}, max_peer_failures: 5}
     end)
 
     :sys.resume(pid)
@@ -1030,6 +1033,9 @@ defmodule CoordinatorTest do
 
     # Retries fail fast, the peer is skipped, and the swarm exhausts —
     # proof the piece was released back to needed instead of stranded.
+    # The skip must precede exhaustion: the incorrect resolve_down path
+    # would exhaust immediately with no retry and no skip.
+    assert_receive {:peer_skipped, _peer}, 15_000
     assert_receive {:swarm_exhausted, info_hash, _progress}, 15_000
     assert info_hash == ctx.info_hash
   end
